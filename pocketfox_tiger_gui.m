@@ -13,14 +13,18 @@
  */
 
 #import <Cocoa/Cocoa.h>
+#include <ApplicationServices/ApplicationServices.h>  /* ImageIO (10.4+) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
 #include "pocketfox_http.h"
 #include "pocketfox_render.h"
 #include "pocketfox_cache.h"
+#include "pocketfox_cookies.h"
 
 /* Forward declarations from pocketfox_ssl_tiger.c */
 extern int pocketfox_ssl_init(void);
@@ -161,6 +165,7 @@ typedef struct {
     volatile int  cancel;       /* set by Stop or by a newer navigation */
     int           gen;          /* loadGen when started */
     BOOL          push;
+    BOOL          lite;         /* url is a text-only edition we switched to */
     double        started;
     HttpResponse *resp;
 } PfLoad;
@@ -181,6 +186,9 @@ typedef struct {
     int           viewSource;
     int           readerMode;   /* show only <main>/<article> when the page has one */
     PfLoad       *currentLoad;  /* the load in progress, or NULL */
+    NSMutableArray *pageForms;  /* NSDictionary per PfForm of the shown page */
+    char          pageURL[2048];
+    int           preferLite;   /* rewrite CNN/NPR to their text editions */
     int           loadGen;      /* bumped per navigation; stale results are dropped */
 }
 - (void)createUI;
@@ -193,6 +201,14 @@ typedef struct {
 - (void)bookmarkSelected:(id)sender;
 - (void)viewSourceAction:(id)sender;
 - (void)readerModeAction:(id)sender;
+- (void)liteModeAction:(id)sender;
+- (void)openLocationAction:(id)sender;
+- (void)clearCookiesAction:(id)sender;
+- (void)submitForm:(int)idx;
+- (NSString *)promptWithTitle:(NSString *)title;
+- (void)loadImage:(NSString *)linkValue;
+- (void)imageThread:(NSValue *)v;
+- (void)imageDone:(NSValue *)v;
 - (void)rebuildBookmarkMenu;
 - (void)updateNavButtons;
 - (void)setStatus:(NSString *)text;
@@ -214,6 +230,9 @@ typedef struct {
     pageTitle[0] = '\0';
     viewSource = 0;
     readerMode = 1;
+    preferLite = 1;
+    pageForms = [[NSMutableArray alloc] init];
+    pageURL[0] = '\0';
 
     /* Create window */
     window = [[NSWindow alloc]
@@ -375,6 +394,20 @@ typedef struct {
     [statusBar display];
 }
 
+/* One tap-to-load image. The background thread fetches and decodes it
+ * straight to display size; the main thread only wraps the pixels. */
+typedef struct {
+    char           url[2048];
+    char           link[2100];     /* the placeholder's link value, to find it again */
+    int            gen;            /* loadGen when started: page still showing? */
+    int            maxpx;          /* longest side to decode to */
+    volatile int   cancel;
+    unsigned char *rgba;           /* premultiplied RGBA, w*h*4 */
+    int            w, h, srcw, srch;
+    size_t         bytes;          /* image file size */
+    char           error[256];
+} PfImageJob;
+
 static double now_s(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -394,10 +427,20 @@ static NSString *kb(size_t n) {
     PfLoad *job;
     HttpResponse *cached;
     const char *url;
+    BOOL lite = NO;
 
-    /* Add scheme if missing */
+    /* Add scheme if missing (links and history always have one) */
     if (![urlString hasPrefix:@"http://"] && ![urlString hasPrefix:@"https://"]) {
         urlString = [@"https://" stringByAppendingString:urlString];
+    }
+    /* Text-only editions of heavy news sites: CNN's front page is 7 MB,
+     * lite.cnn.com 270 KB. */
+    if (preferLite) {
+        char litebuf[2048];
+        if (pf_lite_rewrite([urlString UTF8String], litebuf, sizeof(litebuf))) {
+            NSString *l = [NSString stringWithUTF8String:litebuf];
+            if (l) { urlString = l; lite = YES; }
+        }
     }
     [urlField setStringValue:urlString];
     url = [urlString UTF8String];
@@ -427,6 +470,7 @@ static NSString *kb(size_t n) {
     strcpy(job->url, url);
     job->gen = loadGen;
     job->push = push;
+    job->lite = lite;
     job->started = now_s();
     currentLoad = job;
     [self setLoading:YES];
@@ -452,7 +496,9 @@ static NSString *kb(size_t n) {
         currentLoad = NULL;
         [self setLoading:NO];
         pf_cache_put(job->url, job->resp);   /* keeps 200s only */
-        [self showResponse:job->resp push:job->push requested:job->url note:nil
+        [self showResponse:job->resp push:job->push requested:job->url
+                      note:job->lite ? [NSString stringWithFormat:@"text-only edition, %.1f s",
+                                                 now_s() - job->started] : nil
                    seconds:now_s() - job->started];
     }
     http_response_free(job->resp);
@@ -634,8 +680,17 @@ static NSFont *font_for_style(unsigned style) {
                 char absurl[2048];
                 NSString *target;
                 if (ln[k] == 0 || st[k] + ln[k] > textLen) continue;
-                if (pf_resolve_url(base, page->links[k].href, absurl, sizeof(absurl)) != PF_URL_OK)
+                const char *href = page->links[k].href;
+                size_t fl = strlen(PF_HREF_FORM), il = strlen(PF_HREF_IMAGE);
+                if (strncmp(href, PF_HREF_FORM, fl) == 0) {
+                    snprintf(absurl, sizeof(absurl), "%s", href);     /* index into pageForms */
+                } else if (strncmp(href, PF_HREF_IMAGE, il) == 0) {
+                    char img[2048];
+                    if (pf_resolve_url(base, href + il, img, sizeof(img)) != PF_URL_OK) continue;
+                    snprintf(absurl, sizeof(absurl), "%s%s", PF_HREF_IMAGE, img);
+                } else if (pf_resolve_url(base, href, absurl, sizeof(absurl)) != PF_URL_OK) {
                     continue;   /* #fragment, mailto:, javascript: ... stay plain text */
+                }
                 target = [NSString stringWithUTF8String:absurl];
                 if (!target) continue;
                 [as addAttributes:[NSDictionary dictionaryWithObjectsAndKeys:
@@ -653,6 +708,21 @@ static NSFont *font_for_style(unsigned style) {
 
     [[contentView textStorage] setAttributedString:as];
     [as release];
+
+    /* Keep the page's search forms for when one is clicked. */
+    [pageForms removeAllObjects];
+    snprintf(pageURL, sizeof(pageURL), "%s", base);
+    {
+        size_t k;
+        for (k = 0; k < page->nforms; k++) {
+            NSString *a = [NSString stringWithUTF8String:page->forms[k].action];
+            NSString *f = [NSString stringWithUTF8String:page->forms[k].field];
+            NSString *h = [NSString stringWithUTF8String:page->forms[k].hidden];
+            [pageForms addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                                     a ? a : @"", @"action", f ? f : @"", @"field",
+                                     h ? h : @"", @"hidden", nil]];
+        }
+    }
     pf_page_free(page);
     return linked;
 }
@@ -662,10 +732,233 @@ static NSFont *font_for_style(unsigned style) {
 - (BOOL)textView:(NSTextView *)tv clickedOnLink:(id)link atIndex:(unsigned)charIndex {
     NSString *url = [link isKindOfClass:[NSURL class]] ? [(NSURL *)link absoluteString]
                                                        : [link description];
+    char real[2048];
     if (!url || [url length] == 0) return NO;
+    if ([url hasPrefix:@PF_HREF_FORM]) {
+        [self submitForm:[[url substringFromIndex:[@PF_HREF_FORM length]] intValue]];
+        return YES;
+    }
+    if ([url hasPrefix:@PF_HREF_IMAGE]) {
+        [self loadImage:url];
+        return YES;
+    }
+    /* Search result links go through a click-tracking redirect; go
+     * straight to the destination (one HTTPS request saved). */
+    if (pf_unwrap_redirect([url UTF8String], real, sizeof(real))) {
+        NSString *r = [NSString stringWithUTF8String:real];
+        if (r) url = r;
+    }
     viewSource = 0;
     [self navigateTo:url pushHistory:YES];
     return YES;
+}
+
+/* ---- Search forms ---- */
+
+- (void)promptDone:(id)sender {
+    [NSApp stopModalWithCode:[sender tag]];
+}
+
+/* A small modal panel with one text field (NSAlert's accessory view is
+ * 10.5+, so build it by hand for Tiger). Returns nil if cancelled. */
+- (NSString *)promptWithTitle:(NSString *)title {
+    NSPanel *p = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 380, 112)
+                                            styleMask:NSTitledWindowMask
+                                              backing:NSBackingStoreBuffered defer:NO];
+    NSTextField *label = [[[NSTextField alloc] initWithFrame:NSMakeRect(18, 76, 344, 20)] autorelease];
+    NSTextField *field = [[[NSTextField alloc] initWithFrame:NSMakeRect(20, 46, 340, 24)] autorelease];
+    NSButton *ok = [[[NSButton alloc] initWithFrame:NSMakeRect(272, 8, 92, 32)] autorelease];
+    NSButton *cancel = [[[NSButton alloc] initWithFrame:NSMakeRect(180, 8, 92, 32)] autorelease];
+    NSString *result = nil;
+    int rc;
+
+    [p setTitle:@"PocketFox"];
+    [label setStringValue:title];
+    [label setEditable:NO]; [label setBezeled:NO]; [label setDrawsBackground:NO];
+    [ok setTitle:@"Search"]; [ok setBezelStyle:NSRoundedBezelStyle];
+    [ok setKeyEquivalent:@"\r"]; [ok setTag:NSOKButton];
+    [ok setTarget:self]; [ok setAction:@selector(promptDone:)];
+    [cancel setTitle:@"Cancel"]; [cancel setBezelStyle:NSRoundedBezelStyle];
+    [cancel setKeyEquivalent:@"\033"]; [cancel setTag:NSCancelButton];
+    [cancel setTarget:self]; [cancel setAction:@selector(promptDone:)];
+    [[p contentView] addSubview:label];
+    [[p contentView] addSubview:field];
+    [[p contentView] addSubview:ok];
+    [[p contentView] addSubview:cancel];
+    [p setInitialFirstResponder:field];
+    [p center];
+    rc = [NSApp runModalForWindow:p];
+    if (rc == NSOKButton && [[field stringValue] length] > 0)
+        result = [[[field stringValue] copy] autorelease];
+    [p orderOut:nil];
+    [p release];
+    return result;
+}
+
+- (void)submitForm:(int)idx {
+    NSDictionary *f;
+    NSString *text;
+    PfForm form;
+    char action[2048], url[4096];
+
+    if (idx < 0 || idx >= (int)[pageForms count]) return;
+    f = [pageForms objectAtIndex:idx];
+    text = [self promptWithTitle:@"Search this site for:"];
+    if (!text) return;
+    switch (pf_resolve_url(pageURL, [[f objectForKey:@"action"] UTF8String], action, sizeof(action))) {
+    case PF_URL_OK:
+        break;
+    case PF_URL_SAME_DOC:      /* action="" : the page itself */
+        snprintf(action, sizeof(action), "%s", pageURL);
+        break;
+    default:
+        [self setStatus:@"This form sends somewhere PocketFox cannot go"];
+        return;
+    }
+    form.action = action;
+    form.field = (char *)[[f objectForKey:@"field"] UTF8String];
+    form.hidden = (char *)[[f objectForKey:@"hidden"] UTF8String];
+    if (pf_form_url(action, &form, [text UTF8String], url, sizeof(url)) != 0 ||
+        strlen(url) >= 2048) {
+        [self setStatus:@"Search text too long"];
+        return;
+    }
+    viewSource = 0;
+    [self navigateTo:[NSString stringWithUTF8String:url] pushHistory:YES];
+}
+
+/* ---- Tap-to-load images ---- */
+
+- (void)loadImage:(NSString *)linkValue {
+    PfImageJob *job = (PfImageJob *)calloc(1, sizeof(PfImageJob));
+    const char *lv = [linkValue UTF8String];
+    float width = [[contentView textContainer] containerSize].width;
+    if (!job || !lv || strlen(lv) >= sizeof(job->link)) { free(job); return; }
+    strcpy(job->link, lv);
+    snprintf(job->url, sizeof(job->url), "%s", lv + strlen(PF_HREF_IMAGE));
+    job->gen = loadGen;
+    /* Never decode more pixels than the window can show (and at most 640):
+     * a 4000x3000 photo would be 48 MB of RAM at full size. */
+    job->maxpx = (int)(width - 30);
+    if (job->maxpx > 640) job->maxpx = 640;
+    if (job->maxpx < 64) job->maxpx = 64;
+    [self setStatus:@"Loading image..."];
+    [NSThread detachNewThreadSelector:@selector(imageThread:) toTarget:self
+                           withObject:[NSValue valueWithPointer:job]];
+}
+
+- (void)imageThread:(NSValue *)v {
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    PfImageJob *job = (PfImageJob *)[v pointerValue];
+    HttpResponse *r = http_fetch_opts(job->url, 5, &job->cancel,
+                                      PF_FETCH_NO_COOKIES | PF_FETCH_IMAGE);
+    if (!r || r->status_code != 200 || !r->body_len) {
+        snprintf(job->error, sizeof(job->error), "Image failed: %s",
+                 r && r->error[0] ? r->error : r ? "server said no" : "out of memory");
+    } else {
+        CFDataRef data = CFDataCreate(NULL, (const UInt8 *)r->body, (CFIndex)r->body_len);
+        CGImageSourceRef src = data ? CGImageSourceCreateWithData(data, NULL) : NULL;
+        CGImageRef img = NULL;
+        job->bytes = r->body_len;
+        if (src && CGImageSourceGetCount(src) > 0) {
+            /* Decode straight to display size: for JPEG, ImageIO scales
+             * during decoding, far cheaper than decoding full size. */
+            int maxpx = job->maxpx;
+            CFNumberRef max = CFNumberCreate(NULL, kCFNumberIntType, &maxpx);
+            const void *keys[3] = { kCGImageSourceCreateThumbnailFromImageAlways,
+                                    kCGImageSourceThumbnailMaxPixelSize,
+                                    kCGImageSourceCreateThumbnailWithTransform };
+            const void *vals[3] = { kCFBooleanTrue, max, kCFBooleanTrue };
+            CFDictionaryRef opts = CFDictionaryCreate(NULL, keys, vals, 3,
+                                       &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+            if (props) {
+                CFNumberRef pw = CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+                CFNumberRef ph = CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+                if (pw) CFNumberGetValue(pw, kCFNumberIntType, &job->srcw);
+                if (ph) CFNumberGetValue(ph, kCFNumberIntType, &job->srch);
+                CFRelease(props);
+            }
+            img = CGImageSourceCreateThumbnailAtIndex(src, 0, opts);
+            CFRelease(opts);
+            CFRelease(max);
+        }
+        if (img) {
+            int w = (int)CGImageGetWidth(img), h = (int)CGImageGetHeight(img);
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            job->rgba = (w > 0 && h > 0 && w <= 4096 && h <= 4096)
+                        ? (unsigned char *)calloc((size_t)w * h, 4) : NULL;
+            if (job->rgba) {
+                CGContextRef ctx = CGBitmapContextCreate(job->rgba, w, h, 8, (size_t)w * 4, cs,
+                                                         kCGImageAlphaPremultipliedLast);
+                if (ctx) {
+                    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
+                    CGContextRelease(ctx);
+                    job->w = w;
+                    job->h = h;
+                } else {
+                    free(job->rgba);
+                    job->rgba = NULL;
+                }
+            }
+            CGColorSpaceRelease(cs);
+            CGImageRelease(img);
+        }
+        if (!job->rgba)
+            snprintf(job->error, sizeof(job->error),
+                     "This Mac cannot decode that image (%s)", r->content_type);
+        if (src) CFRelease(src);
+        if (data) CFRelease(data);
+    }
+    http_response_free(r);
+    [self performSelectorOnMainThread:@selector(imageDone:) withObject:v waitUntilDone:NO];
+    [pool release];
+}
+
+- (void)imageDone:(NSValue *)v {
+    PfImageJob *job = (PfImageJob *)[v pointerValue];
+    NSTextStorage *ts = [contentView textStorage];
+    NSString *link = [NSString stringWithUTF8String:job->link];
+    NSRange found = NSMakeRange(NSNotFound, 0);
+
+    if (job->gen == loadGen && link) {
+        /* Find the placeholder again (only the page it was on, unchanged). */
+        unsigned i = 0, n = [ts length];
+        while (i < n) {
+            NSRange r;
+            id val = [ts attribute:NSLinkAttributeName atIndex:i effectiveRange:&r];
+            if (val && [[val description] isEqualToString:link]) { found = r; break; }
+            i = NSMaxRange(r);
+        }
+    }
+    if (found.location != NSNotFound && job->rgba) {
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL pixelsWide:job->w pixelsHigh:job->h
+                       bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+                      colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:job->w * 4
+                        bitsPerPixel:32];
+        if (rep && [rep bitmapData]) {
+            NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(job->w, job->h)];
+            NSTextAttachmentCell *cell;
+            NSTextAttachment *att = [[NSTextAttachment alloc] init];
+            memcpy([rep bitmapData], job->rgba, (size_t)job->w * job->h * 4);
+            [img addRepresentation:rep];
+            cell = [[NSTextAttachmentCell alloc] initImageCell:img];
+            [att setAttachmentCell:cell];
+            [ts replaceCharactersInRange:found
+                    withAttributedString:[NSAttributedString attributedStringWithAttachment:att]];
+            [self setStatus:[NSString stringWithFormat:@"Image %dx%d, %@, shown at %dx%d",
+                             job->srcw, job->srch, kb(job->bytes), job->w, job->h]];
+            [cell release];
+            [att release];
+            [img release];
+        }
+        [rep release];
+    } else if (job->error[0] && job->gen == loadGen) {
+        [self setStatus:[NSString stringWithUTF8String:job->error]];
+    }
+    free(job->rgba);
+    free(job);
 }
 
 - (void)goAction:(id)sender {
@@ -676,6 +969,16 @@ static NSFont *font_for_style(unsigned style) {
     }
     urlString = [urlField stringValue];
     if ([urlString length] == 0) return;
+    {   /* words are a search; a host gets https:// */
+        char target[2048];
+        const char *typed = [urlString UTF8String];
+        if (!typed || pf_url_bar(typed, target, sizeof(target)) < 0) {
+            [self setStatus:@"URL too long"];
+            return;
+        }
+        urlString = [NSString stringWithUTF8String:target];
+        if (!urlString) return;
+    }
     viewSource = 0;
     [self navigateTo:urlString pushHistory:YES];
 }
@@ -738,8 +1041,34 @@ static NSFont *font_for_style(unsigned style) {
         [self navigateTo:[urlField stringValue] pushHistory:NO];
 }
 
+static NSString *cookie_file(void) {
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:
+                         @"Library/Application Support/PocketFox"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir attributes:nil];
+    return [dir stringByAppendingPathComponent:@"cookies.txt"];
+}
+
 - (void)applicationWillTerminate:(NSNotification *)n {
     http_close_idle();   /* also saves the TLS session cleanly */
+    pf_cookies_save([cookie_file() fileSystemRepresentation], time(NULL));
+}
+
+/* Cmd-L: focus the URL bar with its text selected, ready to type over. */
+- (void)openLocationAction:(id)sender {
+    [window makeFirstResponder:urlField];
+    [urlField selectText:sender];
+}
+
+- (void)liteModeAction:(id)sender {
+    preferLite = !preferLite;
+    if ([sender respondsToSelector:@selector(setState:)])
+        [sender setState:preferLite ? NSOnState : NSOffState];
+}
+
+- (void)clearCookiesAction:(id)sender {
+    pf_cookies_clear();
+    unlink([cookie_file() fileSystemRepresentation]);
+    [self setStatus:@"Cookies cleared"];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
@@ -756,6 +1085,7 @@ int main(int argc, char *argv[]) {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
 
     pocketfox_ssl_init();
+    pf_cookies_load([cookie_file() fileSystemRepresentation], time(NULL));
 
     [NSApplication sharedApplication];
 
@@ -776,6 +1106,20 @@ int main(int argc, char *argv[]) {
                 keyEquivalent:@"q"];
     [appMenuItem setSubmenu:appMenu];
 
+    /* Edit menu. Without it, text fields get no Cut/Copy/Paste/Select All
+     * keys at all: in Cocoa those are menu key equivalents, sent to
+     * whatever has focus (nil target = the first responder). */
+    NSMenuItem *editMenuItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:editMenuItem];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [editMenu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    [editMenuItem setSubmenu:editMenu];
+
     /* View menu */
     NSMenuItem *viewMenuItem = [[NSMenuItem alloc] init];
     [mainMenu addItem:viewMenuItem];
@@ -793,12 +1137,32 @@ int main(int argc, char *argv[]) {
     [readerItem setTarget:app];
     [readerItem setState:NSOnState];
     [viewMenu addItem:readerItem];
+    NSMenuItem *liteItem = [[NSMenuItem alloc]
+        initWithTitle:@"Prefer Text-Only News Sites"
+               action:@selector(liteModeAction:)
+        keyEquivalent:@""];
+    [liteItem setTarget:app];
+    [liteItem setState:NSOnState];
+    [viewMenu addItem:liteItem];
+    [viewMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *cookieItem = [[NSMenuItem alloc]
+        initWithTitle:@"Clear Cookies"
+               action:@selector(clearCookiesAction:)
+        keyEquivalent:@""];
+    [cookieItem setTarget:app];
+    [viewMenu addItem:cookieItem];
     [viewMenuItem setSubmenu:viewMenu];
 
     /* Navigate menu */
     NSMenuItem *navMenuItem = [[NSMenuItem alloc] init];
     [mainMenu addItem:navMenuItem];
     NSMenu *navMenu = [[NSMenu alloc] initWithTitle:@"Navigate"];
+
+    NSMenuItem *locItem = [[NSMenuItem alloc]
+        initWithTitle:@"Open Location..." action:@selector(openLocationAction:) keyEquivalent:@"l"];
+    [locItem setTarget:app];
+    [navMenu addItem:locItem];
+    [navMenu addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *backItem = [[NSMenuItem alloc]
         initWithTitle:@"Back" action:@selector(backAction:) keyEquivalent:@"["];

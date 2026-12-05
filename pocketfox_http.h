@@ -39,6 +39,12 @@ HttpResponse *http_fetch(const char *url, int max_redirects);
 HttpResponse *http_fetch_cancellable(const char *url, int max_redirects,
                                      volatile const int *cancel);
 
+/* Flags for http_fetch_opts */
+#define PF_FETCH_NO_COOKIES 1u   /* send and store no cookies */
+#define PF_FETCH_IMAGE      2u   /* Accept: image formats this Mac can decode */
+HttpResponse *http_fetch_opts(const char *url, int max_redirects,
+                              volatile const int *cancel, unsigned flags);
+
 /* Close the kept-alive connection, if any (e.g. at quit, which also saves
  * its TLS session). */
 void http_close_idle(void);
@@ -67,5 +73,19 @@ int pf_parse_url(const char *url, PfURL *out);
 #define PF_URL_SAME_DOC     2
 #define PF_URL_UNSUPPORTED  0
 int pf_resolve_url(const char *base, const char *ref, char *out, size_t outsz);
+
+/* What to load for text typed in the URL bar: a URL (scheme added if
+ * missing; returns 0) or a DuckDuckGo search for it (returns 1). -1 if
+ * empty or too long for out. */
+int pf_url_bar(const char *typed, char *out, size_t outsz);
+
+/* If url is a search engine's click-tracking redirect (DuckDuckGo /l/?uddg=,
+ * Google /url?q=), write the real http(s) destination to out and return 1:
+ * one less HTTPS request per click. Else 0. */
+int pf_unwrap_redirect(const char *url, char *out, size_t outsz);
+
+/* If url has a much lighter text-only edition (CNN -> lite.cnn.com, NPR ->
+ * text.npr.org), write its URL to out and return 1. Else 0. */
+int pf_lite_rewrite(const char *url, char *out, size_t outsz);
 
 #endif /* POCKETFOX_HTTP_H */

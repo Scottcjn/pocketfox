@@ -83,13 +83,16 @@ case "$MACHINE" in
 esac
 
 CFLAGS="-O2 $ARCH_FLAGS -DHAVE_MBEDTLS -I$MBEDTLS_INC"
-LDFLAGS="-L$MBEDTLS_LIB -lmbedtls -lmbedx509 -ltfpsacrypto -lz -framework Cocoa"
+LDFLAGS="-L$MBEDTLS_LIB -lmbedtls -lmbedx509 -ltfpsacrypto -lz -lpthread -framework Cocoa -framework ApplicationServices"
 
 echo "Compiling pocketfox_ssl_tiger.c..."
 $CC $CFLAGS -std=c99 -c pocketfox_ssl_tiger.c -o pocketfox_ssl_tiger.o
 
 echo "Compiling pocketfox_http.c..."
 $CC $CFLAGS -std=c99 -c pocketfox_http.c -o pocketfox_http.o
+
+echo "Compiling pocketfox_cookies.c..."
+$CC $CFLAGS -std=c99 -c pocketfox_cookies.c -o pocketfox_cookies.o
 
 echo "Compiling pocketfox_cache.c..."
 $CC $CFLAGS -std=c99 -c pocketfox_cache.c -o pocketfox_cache.o
@@ -102,7 +105,7 @@ $CC $CFLAGS -c pocketfox_tiger_gui.m -o pocketfox_tiger_gui.o
 
 echo "Linking PocketFox..."
 $CC $ARCH_FLAGS -o PocketFox \
-    pocketfox_tiger_gui.o pocketfox_http.o pocketfox_cache.o pocketfox_render.o pocketfox_ssl_tiger.o \
+    pocketfox_tiger_gui.o pocketfox_http.o pocketfox_cookies.o pocketfox_cache.o pocketfox_render.o pocketfox_ssl_tiger.o \
     $LDFLAGS
 
 echo ""

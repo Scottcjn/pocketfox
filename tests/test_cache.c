@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- *   cc -std=c99 -I.. test_cache.c ../pocketfox_cache.c ../pocketfox_http.c ../pocketfox_ssl_tiger.c -lz -lpthread
+ *   cc -std=c99 -I.. test_cache.c ../pocketfox_cache.c ../pocketfox_http.c ../pocketfox_cookies.c ../pocketfox_ssl_tiger.c -lz -lpthread
  */
 #include "../pocketfox_cache.h"
 #include <stdio.h>

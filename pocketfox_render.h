@@ -34,6 +34,17 @@ typedef struct {
     unsigned style;    /* PF_BOLD | PF_ITALIC | PF_MONO | PF_HEADING(n) */
 } PfSpan;
 
+/* A GET form with one text field (a search box). The page text shows it
+ * as a link whose href is PF_HREF_FORM followed by its index in forms. */
+typedef struct {
+    char *action;      /* as written in the page ("" = the page's own URL) */
+    char *field;       /* name of the text field the user fills in */
+    char *hidden;      /* the other fields, URL-encoded: "a=1&b=2" (or "") */
+} PfForm;
+
+#define PF_HREF_FORM   "pocketfox-form:"    /* + decimal index into PfPage.forms */
+#define PF_HREF_IMAGE  "pocketfox-image:"   /* + image URL as written in the page */
+
 typedef struct {
     char   *text;      /* UTF-8 (or the page's own bytes), NUL-terminated */
     size_t  text_len;
@@ -42,11 +53,13 @@ typedef struct {
     PfSpan *spans;
     size_t  nspans;
     int     reader;    /* 1 if reader mode found a main/article and used it */
+    PfForm *forms;
+    size_t  nforms;
 } PfPage;
 
 /* Render options */
 #define PF_OPT_READER  1u   /* show only <main> / <article> / role="main" if the
-                               page has one, and drop nav/aside/footer/forms */
+                               page has one, and drop nav/aside/footer */
 
 /* Render HTML to readable text and record where links and styled runs are.
  *   - an element stack: <script>, <style>, <head>, <svg>, <select>, <button>,
@@ -58,10 +71,26 @@ typedef struct {
  *   - decodes named AND numeric (&#NNN; / &#xHH;) entities to UTF-8
  *   - a link with no visible text (e.g. an image link) shows its image's
  *     alt text, else "[link]"
+ *   - page mode only: a standalone image becomes a "[image: alt]" link to
+ *     PF_HREF_IMAGE + its URL (srcset: the smallest variant >= 400 px wide;
+ *     icons, tracking pixels and SVG are left out), and a GET form with a
+ *     text field becomes a "[label ...]" link to PF_HREF_FORM + index
  * Returns NULL on allocation failure. Free with pf_page_free(). */
 PfPage *pf_render_page_opts(const char *html, size_t html_len, unsigned opts);
 PfPage *pf_render_page(const char *html, size_t html_len);   /* opts = 0 */
 void    pf_page_free(PfPage *page);
+
+/* The URL that submitting form f with text gives: action_abs (the form's
+ * action already resolved to an absolute URL) with its query replaced by
+ * the hidden fields and field=text, URL-encoded. Returns 0, or -1 if it
+ * does not fit in outsz. */
+int pf_form_url(const char *action_abs, const PfForm *f, const char *text,
+                char *out, size_t outsz);
+
+/* application/x-www-form-urlencoded: space -> '+', A-Z a-z 0-9 * - . _
+ * kept, every other byte %XX. Returns the length written, or (size_t)-1
+ * if it does not fit (out is then an empty string). */
+size_t pf_urlencode(const char *in, char *out, size_t outsz);
 
 /* Convert n byte offsets into page->text (any order) into UTF-16 code-unit
  * offsets, what Cocoa's NSRange uses. One pass over the text after sorting.

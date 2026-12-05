@@ -134,7 +134,7 @@ int main(void) {
                 "spaces around = and single quotes");
     expect_link("<a data-href=\"/no\" href=\"/yes\">Y</a>", 0, "Y", "/yes",
                 "data-href is not href");
-    expect_link("<a href=\"/img\"><img src=x.png></a>", 0, "[link]", "/img",
+    expect_link("<a href=\"/img\"><img src=x.png width=16></a>", 0, "[link]", "/img",
                 "image-only link shown as [link]");
     expect_link("<p>caf&#233; <a href=\"/c\">caf&#233;</a></p>", 0, "caf\xc3\xa9", "/c",
                 "link text with an entity");
@@ -236,6 +236,76 @@ int main(void) {
         int ok = pg && pf_utf16_offsets(pg, off, u, 3) == 0 && u[0] == 4 && u[1] == 0 && u[2] == 1;
         printf(ok ? "  PASS: %s\n" : "  FAIL: %s\n", "pf_utf16_offsets in any order");
         if (!ok) { fails++; printf("        got %lu %lu %lu\n", u[0], u[1], u[2]); }
+        pf_page_free(pg);
+    }
+
+    /* 7. forms and images (page mode) */
+    {
+        const char *h = "<form action=\"/w/index.php\" method=get>"
+                        "<input type=hidden name=title value=\"Special:Search\">"
+                        "<input type=search name=search placeholder=\"Search Wikipedia\">"
+                        "<input type=hidden name=go value=Go><input type=submit value=Search></form>";
+        PfPage *pg = pf_render_page(h, strlen(h));
+        char url[512];
+        int ok = pg && pg->nforms == 1 && pg->nlinks == 1 &&
+                 strcmp(pg->links[0].href, PF_HREF_FORM "0") == 0 &&
+                 strstr(pg->text, "[Search Wikipedia ...]") &&
+                 strcmp(pg->forms[0].field, "search") == 0 &&
+                 strcmp(pg->forms[0].hidden, "title=Special%3ASearch&go=Go") == 0 &&
+                 pf_form_url("https://en.wikipedia.org/w/index.php?old=1", &pg->forms[0],
+                             "power mac & G5", url, sizeof(url)) == 0 &&
+                 strcmp(url, "https://en.wikipedia.org/w/index.php?title=Special%3ASearch&go=Go"
+                             "&search=power+mac+%26+G5") == 0;
+        printf(ok ? "  PASS: %s\n" : "  FAIL: %s\n", "GET search form: link, hidden fields, submit URL");
+        if (!ok) { fails++; if (pg) printf("        text [%s] nforms %lu\n", pg->text, (unsigned long)pg->nforms); }
+        pf_page_free(pg);
+    }
+    expect_nlinks("<form method=post action=/login><input name=user></form>", 0, "POST form: no control");
+    expect_nlinks("<form><input type=checkbox name=c></form>", 0, "form without a text field: no control");
+    {
+        char out[64];
+        int ok = pf_urlencode("a b&c=\xc3\xa9~", out, sizeof(out)) != (size_t)-1 &&
+                 strcmp(out, "a+b%26c%3D%C3%A9%7E") == 0 &&
+                 pf_urlencode("toolong", out, 4) == (size_t)-1 && out[0] == '\0';
+        printf(ok ? "  PASS: %s\n" : "  FAIL: %s\n", "urlencode, and refusing to truncate");
+        if (!ok) fails++;
+    }
+    expect_link("<p>x</p><img src=\"/a.jpg\" alt=\"A cat\">", 0, "[image: A cat]", PF_HREF_IMAGE "/a.jpg",
+                "standalone image becomes an [image] control");
+    expect_link("<img src=s.jpg srcset=\"big.jpg 2000w, mid.jpg 640w, small.jpg 320w\">", 0, "[image]",
+                PF_HREF_IMAGE "mid.jpg", "srcset: smallest >= 400 px");
+    expect_link("<img src=\"data:image/gif;base64,R0l\" data-src=\"/lazy.jpg\">", 0, "[image]",
+                PF_HREF_IMAGE "/lazy.jpg", "lazy-loaded image uses data-src");
+    expect_nlinks("<img src=/px.gif width=1 height=1><img src=/i.svg><img src=/icon.png width=16>", 0,
+                  "tracking pixel, SVG and icon left out");
+    expect_link("<a href=/home><img src=/logo.png alt=Home></a>", 0, "Home", "/home",
+                "image inside a link still names the link");
+    expect_link("<a href=\"/wiki/File:G5.jpg\"><img src=\"//up.org/g5.jpg\" width=250 height=200></a>", 0,
+                "[image]", PF_HREF_IMAGE "//up.org/g5.jpg", "unnamed image link offers the image");
+    expect_link("<a href=/x><img src=/i.svg></a>", 0, "[link]", "/x", "unnamed SVG link stays [link]");
+    {
+        /* alt text cut must not split a UTF-8 character */
+        char h[512];
+        PfPage *pg;
+        int k, ok;
+        strcpy(h, "<img src=/x.jpg alt=\"");
+        for (k = 0; k < 40; k++) strcat(h, "\xd0\x96");      /* 80 bytes of Cyrillic Zhe */
+        strcat(h, "\">");
+        pg = pf_render_page(h, strlen(h));
+        ok = pg && pg->nlinks == 1;
+        if (ok) {   /* valid UTF-8 throughout */
+            const unsigned char *t = (const unsigned char *)pg->text;
+            size_t i = 0;
+            while (t[i] && ok) {
+                int len = t[i] < 0x80 ? 1 : (t[i] >> 5) == 6 ? 2 : (t[i] >> 4) == 14 ? 3 : (t[i] >> 3) == 30 ? 4 : 0;
+                int q;
+                if (!len) ok = 0;
+                for (q = 1; ok && q < len; q++) if ((t[i + q] & 0xC0) != 0x80) ok = 0;
+                i += len ? len : 1;
+            }
+        }
+        printf(ok ? "  PASS: %s\n" : "  FAIL: %s\n", "long non-ASCII alt text shortened on a character boundary");
+        if (!ok) { fails++; if (pg) printf("        [%s]\n", pg->text); }
         pf_page_free(pg);
     }
     printf("\n%s\n", fails == 0 ? "ALL PASS" : "FAILED");

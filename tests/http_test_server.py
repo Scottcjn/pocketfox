@@ -37,8 +37,13 @@ class H(socketserver.BaseRequestHandler):
             if not line:
                 return
             path = line.split()[1].decode()
-            while f.readline() not in (b"\r\n", b"\n", b""):
-                pass
+            self.cookie = ""
+            while True:
+                h = f.readline()
+                if h in (b"\r\n", b"\n", b""):
+                    break
+                if h.lower().startswith(b"cookie:"):
+                    self.cookie = h[7:].strip().decode()
             if not self.answer(path):
                 return
 
@@ -104,6 +109,12 @@ class H(socketserver.BaseRequestHandler):
             return False
         elif path == "/204":
             s(resp("204 No Content", []))
+        elif path == "/setcookie-redir":
+            s(resp("302 Found", [("Location", "/echo-cookie"), ("Set-Cookie", "a=1; Path=/"),
+                                 ("Set-Cookie", "b=2; Path=/; Max-Age=60"), ("Content-Length", 0)]))
+        elif path == "/echo-cookie":
+            body = self.cookie.encode()
+            s(resp("200 OK", [("Content-Length", len(body))], body))
         elif path == "/stats":
             body = str(connections).encode()
             s(resp("200 OK", [("Content-Length", len(body))], body))

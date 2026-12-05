@@ -46,6 +46,39 @@ int main(int argc, char **argv) {
 
     snprintf(base, sizeof(base), "http://127.0.0.1:%s", argc > 1 ? argv[1] : "8765");
 
+    {   /* URL helpers (no network) */
+        char o[2048];
+        CHECK(pf_url_bar("example.com", o, sizeof(o)) == 0 && !strcmp(o, "https://example.com"),
+              "url bar: bare host gets https://");
+        CHECK(pf_url_bar("  http://info.cern.ch  ", o, sizeof(o)) == 0 && !strcmp(o, "http://info.cern.ch"),
+              "url bar: URL kept, spaces trimmed");
+        CHECK(pf_url_bar("power mac g5", o, sizeof(o)) == 1 &&
+              !strcmp(o, "https://html.duckduckgo.com/html/?q=power+mac+g5"), "url bar: words are a search");
+        CHECK(pf_url_bar("tiger", o, sizeof(o)) == 1, "url bar: one word without a dot is a search");
+        CHECK(pf_url_bar("c++ & caf\xc3\xa9", o, sizeof(o)) == 1 &&
+              !strcmp(o, "https://html.duckduckgo.com/html/?q=c%2B%2B+%26+caf%C3%A9"), "url bar: search encoded");
+        CHECK(pf_url_bar("localhost:8080/x", o, sizeof(o)) == 0, "url bar: localhost is a URL");
+        CHECK(pf_url_bar("   ", o, sizeof(o)) == -1, "url bar: empty");
+        CHECK(pf_unwrap_redirect("https://duckduckgo.com/l/?uddg=https%3A%2F%2Fen.wikipedia.org%2Fwiki%2FPower_Mac_G5&rut=ab",
+                                 o, sizeof(o)) == 1 && !strcmp(o, "https://en.wikipedia.org/wiki/Power_Mac_G5"),
+              "DuckDuckGo click redirect unwrapped");
+        CHECK(pf_unwrap_redirect("https://www.google.com/url?q=https://example.com/a%3Fb%3D1&sa=U", o, sizeof(o)) == 1 &&
+              !strcmp(o, "https://example.com/a?b=1"), "Google click redirect unwrapped");
+        CHECK(pf_unwrap_redirect("https://duckduckgo.com/l/?uddg=javascript%3Aalert(1)", o, sizeof(o)) == 0,
+              "unwrap refuses non-http targets");
+        CHECK(pf_unwrap_redirect("https://evilduckduckgo.com/l/?uddg=https%3A%2F%2Fx.com", o, sizeof(o)) == 0,
+              "unwrap only for the real domain");
+        CHECK(pf_lite_rewrite("https://www.cnn.com/2026/12/04/asia/story", o, sizeof(o)) == 1 &&
+              !strcmp(o, "https://lite.cnn.com/2026/12/04/asia/story"), "CNN article -> lite.cnn.com");
+        CHECK(pf_lite_rewrite("https://www.npr.org/2026/12/05/nx-s1-6065496/some-slug", o, sizeof(o)) == 1 &&
+              !strcmp(o, "https://text.npr.org/nx-s1-6065496"), "NPR story -> text.npr.org by ID");
+        CHECK(pf_lite_rewrite("https://www.npr.org/", o, sizeof(o)) == 1 && !strcmp(o, "https://text.npr.org/"),
+              "NPR front page");
+        CHECK(pf_lite_rewrite("https://www.npr.org/sections/news/", o, sizeof(o)) == 0, "NPR section: no lite page");
+        CHECK(pf_lite_rewrite("https://lite.cnn.com/", o, sizeof(o)) == 0 &&
+              pf_lite_rewrite("https://en.wikipedia.org/", o, sizeof(o)) == 0, "others untouched");
+    }
+
     r = get("/cl");
     CHECK(r && r->status_code == 200 && r->body_len == page_len, "Content-Length body");
     CHECK(r && strcmp(r->content_type, "text/html") == 0, "Content-Type parsed");
@@ -138,6 +171,19 @@ int main(int argc, char **argv) {
         CHECK(r && r->status_code == -1 && strcmp(r->error, "Stopped") == 0 &&
               time(NULL) - t0 <= 4, "Stop ends a stalled download within ~1 s");
         if (r) printf("        error=\"%s\" after %ld s\n", r->error, (long)(time(NULL) - t0));
+        http_response_free(r);
+    }
+
+    r = get("/setcookie-redir");
+    CHECK(r && r->status_code == 200 && r->body && strcmp(r->body, "a=1; b=2") == 0,
+          "cookies set on a redirect are sent to its target");
+    if (r) printf("        Cookie header seen by server: \"%s\"\n", r->body ? r->body : "");
+    http_response_free(r);
+    {
+        char url[256];
+        snprintf(url, sizeof(url), "%s/echo-cookie", base);
+        r = http_fetch_opts(url, 5, NULL, PF_FETCH_NO_COOKIES | PF_FETCH_IMAGE);
+        CHECK(r && r->body && r->body_len == 0, "image fetches send no cookies");
         http_response_free(r);
     }
 

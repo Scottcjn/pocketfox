@@ -16,6 +16,7 @@
  */
 
 #include "pocketfox_http.h"
+#include "pocketfox_cookies.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -150,6 +151,7 @@ typedef struct {
 
 static Connection          *g_idle = NULL;     /* the one kept-alive connection */
 static volatile const int  *g_cancel = NULL;   /* the running fetch's Stop flag */
+static unsigned             g_flags = 0;       /* PF_FETCH_* of the running fetch */
 static pthread_mutex_t      g_fetch_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int stop_requested(void) { return g_cancel && *g_cancel; }
@@ -603,15 +605,182 @@ finish_absolute:
 }
 
 /* ============================================
+ * URL bar search, redirect unwrapping, lite sites
+ * ============================================ */
+
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Value of query parameter name in url, percent-decoded ('+' -> ' '). */
+static int query_param(const char *url, const char *name, char *out, size_t outsz) {
+    const char *q = strchr(url, '?');
+    size_t nl = strlen(name);
+    while (q) {
+        q++;
+        if (strncmp(q, name, nl) == 0 && q[nl] == '=') {
+            const char *v = q + nl + 1;
+            size_t o = 0;
+            while (*v && *v != '&' && *v != '#') {
+                char c = *v++;
+                if (c == '%' && hexval(v[0]) >= 0 && hexval(v[1]) >= 0) {
+                    c = (char)(hexval(v[0]) * 16 + hexval(v[1]));
+                    v += 2;
+                } else if (c == '+') {
+                    c = ' ';
+                }
+                if (o + 1 >= outsz) return 0;
+                out[o++] = c;
+            }
+            out[o] = '\0';
+            return 1;
+        }
+        q = strchr(q, '&');
+    }
+    return 0;
+}
+
+static int host_is(const char *host, const char *domain) {   /* domain or a subdomain */
+    size_t hl = strlen(host), dl = strlen(domain);
+    return strcasecmp(host, domain) == 0 ||
+           (hl > dl && host[hl - dl - 1] == '.' && strcasecmp(host + hl - dl, domain) == 0);
+}
+
+int pf_unwrap_redirect(const char *url, char *out, size_t outsz) {
+    PfURL u;
+    char target[2048];
+    if (!pf_parse_url(url, &u)) return 0;
+    if ((host_is(u.host, "duckduckgo.com") && strncmp(u.path, "/l/", 3) == 0 &&
+         query_param(u.path, "uddg", target, sizeof(target))) ||
+        ((host_is(u.host, "google.com") || strncmp(u.host, "www.google.", 11) == 0) &&
+         strncmp(u.path, "/url?", 5) == 0 &&
+         (query_param(u.path, "q", target, sizeof(target)) ||
+          query_param(u.path, "url", target, sizeof(target))))) {
+        if ((strncmp(target, "https://", 8) == 0 || strncmp(target, "http://", 7) == 0) &&
+            strlen(target) < outsz && !strpbrk(target, " \r\n")) {
+            strcpy(out, target);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int pf_lite_rewrite(const char *url, char *out, size_t outsz) {
+    PfURL u;
+    int n = -1;
+    if (!pf_parse_url(url, &u) || strcmp(u.scheme, "https") != 0 || u.port != 443) return 0;
+    if (!strcasecmp(u.host, "cnn.com") || !strcasecmp(u.host, "www.cnn.com") ||
+        !strcasecmp(u.host, "edition.cnn.com")) {
+        /* Same paths: front page and articles (about 10x smaller) */
+        if (strncmp(u.path, "/videos/", 8) != 0 && strncmp(u.path, "/live-news/", 11) != 0)
+            n = snprintf(out, outsz, "https://lite.cnn.com%s", u.path);
+    } else if (!strcasecmp(u.host, "npr.org") || !strcasecmp(u.host, "www.npr.org")) {
+        /* text.npr.org knows stories by their ID: /nx-s1-123, /g-s1-123 */
+        const char *id = strstr(u.path, "/nx-s1-");
+        if (!id) id = strstr(u.path, "/g-s1-");
+        if (id) {
+            size_t len = strcspn(id + 1, "/?#");
+            n = snprintf(out, outsz, "https://text.npr.org/%.*s", (int)len, id + 1);
+        } else if (!strcmp(u.path, "/")) {
+            n = snprintf(out, outsz, "https://text.npr.org/");
+        }
+    }
+    return n > 0 && (size_t)n < outsz;
+}
+
+int pf_url_bar(const char *typed, char *out, size_t outsz) {
+    const char *t = typed;
+    size_t len;
+    int search;
+    while (*t == ' ' || *t == '\t') t++;
+    len = strlen(t);
+    while (len && (t[len - 1] == ' ' || t[len - 1] == '\t')) len--;
+    if (!len) return -1;
+    if (strncasecmp(t, "http://", 7) == 0 || strncasecmp(t, "https://", 8) == 0) {
+        search = memchr(t, ' ', len) != NULL;
+        if (!search) {
+            if (len >= outsz) return -1;
+            memcpy(out, t, len);
+            out[len] = '\0';
+            return 0;
+        }
+    } else {
+        /* A URL has a dot (or is localhost) and no spaces; anything else
+         * is a search. */
+        size_t k;
+        int dot = 0, space = 0;
+        for (k = 0; k < len; k++) {
+            if (t[k] == '.') dot = 1;
+            if (t[k] == ' ') space = 1;
+        }
+        search = space || !(dot || (len >= 9 && strncasecmp(t, "localhost", 9) == 0));
+        if (!search) {
+            if (len + 8 >= outsz) return -1;
+            memcpy(out, "https://", 8);
+            memcpy(out + 8, t, len);
+            out[len + 8] = '\0';
+            return 0;
+        }
+    }
+    {   /* DuckDuckGo's no-JavaScript results page */
+        static const char HEX[] = "0123456789ABCDEF";
+        size_t o = (size_t)snprintf(out, outsz, "https://html.duckduckgo.com/html/?q="), k;
+        for (k = 0; k < len; k++) {
+            unsigned char c = (unsigned char)t[k];
+            if (o + 4 >= outsz) return -1;
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '-' || c == '.' || c == '_')
+                out[o++] = (char)c;
+            else if (c == ' ')
+                out[o++] = '+';
+            else {
+                out[o++] = '%';
+                out[o++] = HEX[c >> 4];
+                out[o++] = HEX[c & 15];
+            }
+        }
+        out[o] = '\0';
+        return 1;
+    }
+}
+
+/* ============================================
  * Main HTTP Fetch
  * ============================================ */
+
+/* Every Set-Cookie line (find_header only finds the first). */
+static void store_cookies(const char *headers, const PfURL *u, const char *cpath) {
+    const char *p = headers;
+    time_t now = time(NULL);
+    if (g_flags & PF_FETCH_NO_COOKIES) return;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        if (len > 11 && strncasecmp(p, "Set-Cookie:", 11) == 0) {
+            char *v = (char *)malloc(len - 10);
+            if (v) {
+                const char *s = p + 11;
+                while (*s == ' ' || *s == '\t') s++;
+                memcpy(v, s, len - (size_t)(s - p));
+                v[len - (size_t)(s - p)] = '\0';
+                pf_cookies_set(u->host, cpath, strcmp(u->scheme, "https") == 0, v, now);
+                free(v);
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+}
 
 /* Send the request and read the response on c. Returns 0 if a response was
  * read (resp filled, *reusable says whether c can serve another request),
  * 1 if c turned out to be dead before any response byte (a kept-alive
  * connection the server had closed: retry on a new one), -1 on error. */
 static int exchange(Connection *c, const PfURL *u, HttpResponse *resp, int *reusable) {
-    char request[4096], hostport[300], line[8192];
+    char request[12288], hostport[300], line[8192], cookies[8192], cpath[2048];
     Buf head, body;
     int status = 0, chunked, has_len, minor = 1, got_any = 0;
     size_t clen = 0;
@@ -623,17 +792,31 @@ static int exchange(Connection *c, const PfURL *u, HttpResponse *resp, int *reus
         snprintf(hostport, sizeof(hostport), "%s", u->host);
     else
         snprintf(hostport, sizeof(hostport), "%s:%d", u->host, u->port);
+    /* Cookies match on the path without the query. */
+    snprintf(cpath, sizeof(cpath), "%s", u->path);
+    cpath[strcspn(cpath, "?")] = '\0';
+    cookies[0] = '\0';
+    if (!(g_flags & PF_FETCH_NO_COOKIES))
+        pf_cookies_header(u->host, cpath, strcmp(u->scheme, "https") == 0, time(NULL),
+                          cookies, sizeof(cookies));
     /* gzip/deflate: pages arrive 3-10x smaller, so there is that much less
-     * to receive and decrypt; zlib inflates far faster than a G4 decrypts. */
+     * to receive and decrypt; zlib inflates far faster than a G4 decrypts.
+     * Images: ask for formats Mac OS X 10.4/10.5 can decode, so servers
+     * that would send WebP or AVIF send JPEG/PNG/GIF instead. */
     if (snprintf(request, sizeof(request),
                  "GET %s HTTP/1.1\r\n"
                  "Host: %s\r\n"
                  "User-Agent: PocketFox/3.0 (Macintosh; PPC Mac OS X)\r\n"
-                 "Accept: text/html, application/xhtml+xml, text/plain;q=0.9, */*;q=0.5\r\n"
+                 "Accept: %s\r\n"
                  "Accept-Encoding: gzip, deflate\r\n"
                  "Accept-Language: en\r\n"
+                 "%s%s%s"
                  "Connection: keep-alive\r\n\r\n",
-                 u->path, hostport) >= (int)sizeof(request)) {
+                 u->path, hostport,
+                 (g_flags & PF_FETCH_IMAGE) ? "image/jpeg, image/png, image/gif;q=0.9"
+                     : "text/html, application/xhtml+xml, text/plain;q=0.9, */*;q=0.5",
+                 cookies[0] ? "Cookie: " : "", cookies, cookies[0] ? "\r\n" : "")
+            >= (int)sizeof(request)) {
         snprintf(resp->error, sizeof(resp->error), "URL too long");
         return -1;
     }
@@ -680,6 +863,8 @@ static int exchange(Connection *c, const PfURL *u, HttpResponse *resp, int *reus
     }
     resp->headers = head.p ? head.p : (char *)calloc(1, 1);
     resp->status_code = status;
+    if (!resp->headers) { snprintf(resp->error, sizeof(resp->error), "Out of memory"); return -1; }
+    store_cookies(resp->headers, u, cpath);
     v = find_header(resp->headers, "Content-Type");
     if (v) extract_header_value(v, resp->content_type, sizeof(resp->content_type));
 
@@ -863,15 +1048,22 @@ static HttpResponse *fetch_locked(const char *url, int max_redirects) {
     }
 }
 
-HttpResponse *http_fetch_cancellable(const char *url, int max_redirects,
-                                     volatile const int *cancel) {
+HttpResponse *http_fetch_opts(const char *url, int max_redirects,
+                              volatile const int *cancel, unsigned flags) {
     HttpResponse *resp;
     pthread_mutex_lock(&g_fetch_lock);
     g_cancel = cancel;
+    g_flags = flags;
     resp = fetch_locked(url, max_redirects);
     g_cancel = NULL;
+    g_flags = 0;
     pthread_mutex_unlock(&g_fetch_lock);
     return resp;
+}
+
+HttpResponse *http_fetch_cancellable(const char *url, int max_redirects,
+                                     volatile const int *cancel) {
+    return http_fetch_opts(url, max_redirects, cancel, 0);
 }
 
 HttpResponse *http_fetch(const char *url, int max_redirects) {

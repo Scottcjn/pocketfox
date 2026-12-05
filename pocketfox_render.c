@@ -236,7 +236,7 @@ static const char *const SKIP_EL[] = {
     "object", "dialog", "template", "datalist", "map", NULL };
 /* Also skipped in reader mode. */
 static const char *const READER_SKIP_EL[] = {
-    "nav", "aside", "footer", "form", "menu", NULL };
+    "nav", "aside", "footer", "menu", NULL };
 static const char *const BLOCK_EL[] = {
     "address", "article", "aside", "blockquote", "center", "dd", "details",
     "dialog", "div", "dl", "dt", "fieldset", "figcaption", "figure",
@@ -297,6 +297,73 @@ static void spans_add(Spans *S, size_t start, size_t end, unsigned style) {
     S->n++;
 }
 
+typedef struct {
+    PfForm *v;
+    size_t  n, cap;
+    int     failed;
+} Forms;
+
+static char *dupstr(const char *s) {
+    char *d = (char *)malloc(strlen(s) + 1);
+    if (d) strcpy(d, s);
+    return d;
+}
+
+size_t pf_urlencode(const char *in, char *out, size_t outsz) {
+    static const char HEX[] = "0123456789ABCDEF";
+    size_t o = 0;
+    for (; *in; in++) {
+        unsigned char c = (unsigned char)*in;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '*' || c == '-' || c == '.' || c == '_' || c == ' ') {
+            if (o + 1 >= outsz) goto full;
+            out[o++] = c == ' ' ? '+' : (char)c;
+        } else {
+            if (o + 3 >= outsz) goto full;
+            out[o++] = '%';
+            out[o++] = HEX[c >> 4];
+            out[o++] = HEX[c & 15];
+        }
+    }
+    if (outsz) out[o] = '\0';
+    return o;
+full:
+    if (outsz) out[0] = '\0';
+    return (size_t)-1;
+}
+
+/* Append "name=value" (encoded) to *dst, '&'-separated. */
+static void form_add_pair(char **dst, const char *name, const char *value) {
+    size_t nl = strlen(name) * 3 + 1, vl = strlen(value) * 3 + 1;
+    size_t old = *dst ? strlen(*dst) : 0;
+    char *n = (char *)malloc(nl), *v = (char *)malloc(vl), *d;
+    if (!n || !v) { free(n); free(v); return; }
+    pf_urlencode(name, n, nl);
+    pf_urlencode(value, v, vl);
+    d = (char *)realloc(*dst, old + strlen(n) + strlen(v) + 3);
+    if (d) {
+        sprintf(d + old, "%s%s=%s", old ? "&" : "", n, v);
+        *dst = d;
+    }
+    free(n);
+    free(v);
+}
+
+int pf_form_url(const char *action_abs, const PfForm *f, const char *text,
+                char *out, size_t outsz) {
+    size_t base = strcspn(action_abs, "?#"), tl = strlen(text) * 3 + 1, fl = strlen(f->field) * 3 + 1;
+    char *te = (char *)malloc(tl), *fe = (char *)malloc(fl);
+    int n;
+    if (!te || !fe) { free(te); free(fe); return -1; }
+    pf_urlencode(text, te, tl);
+    pf_urlencode(f->field, fe, fl);
+    n = snprintf(out, outsz, "%.*s?%s%s%s=%s", (int)base, action_abs,
+                 f->hidden, f->hidden[0] ? "&" : "", fe, te);
+    free(te);
+    free(fe);
+    return (n < 0 || (size_t)n >= outsz) ? -1 : 0;
+}
+
 #define NOSTART ((size_t)-1)
 #define MAX_DEPTH 512
 
@@ -316,6 +383,7 @@ typedef struct {
     char    *href;      /* E_LINK only (malloc'd) */
     char    *label;     /* E_LINK: aria-label/title, else first img alt (malloc'd) */
     int      had_img;   /* E_LINK: contained an <img> */
+    char    *img;       /* E_LINK: PF_HREF_IMAGE + its first image's URL (malloc'd) */
     int      counter;   /* E_OL: last item number */
 } Elem;
 
@@ -332,6 +400,8 @@ typedef struct {
     int      pending_space, cell_gap, cells;
     int      cells_open;               /* open td/th elements */
     size_t   cell_start;               /* output offset where the current cell began */
+    Forms   *forms;                    /* NULL in plain mode */
+    int      cur_form;                 /* index of the open GET form, -1 none */
 } R;
 
 static int visible(const R *r) {
@@ -385,6 +455,8 @@ static size_t text_end(const R *r, size_t start) {
     return end;
 }
 
+static int image_url(const char *a, const char *ae, char *url, size_t urlsz);
+
 static void elem_close(R *r, Elem *e) {
     if (e->f & E_LINK) {
         if (visible(r)) {
@@ -393,8 +465,19 @@ static void elem_close(R *r, Elem *e) {
                  * image link with none of those is "[link]"; a text-less,
                  * image-less link is a CSS icon and is left out. */
                 if (e->start == NOSTART) {
-                    if (e->label && e->label[0]) text_str(r, e->label);
-                    else if (e->had_img) text_str(r, "[link]");
+                    if (e->label && e->label[0]) {
+                        text_str(r, e->label);
+                    } else if (e->img) {
+                        /* An unnamed picture that links to its own page
+                         * (Wikipedia's File: pages, galleries): offering
+                         * the picture is more use than "[link]". */
+                        free(e->href);
+                        e->href = e->img;
+                        e->img = NULL;
+                        text_str(r, "[image]");
+                    } else if (e->had_img) {
+                        text_str(r, "[link]");
+                    }
                 }
                 if (e->start != NOSTART && text_end(r, e->start) > e->start)
                     links_add(r->links, e->start, text_end(r, e->start), e->href);
@@ -408,7 +491,8 @@ static void elem_close(R *r, Elem *e) {
         spans_add(r->spans, e->start, text_end(r, e->start), e->style);
     free(e->href);
     free(e->label);
-    e->href = e->label = NULL;
+    free(e->img);
+    e->href = e->label = e->img = NULL;
 }
 
 /* Pop the stack down to (and including) index d. */
@@ -423,6 +507,7 @@ static void pop_to(R *r, int d) {
         if (e->f & E_PRE)  r->pre--;
         if (e->f & E_LIST) r->lists--;
         if (!strcmp(e->name, "td") || !strcmp(e->name, "th")) r->cells_open--;
+        if (!strcmp(e->name, "form")) r->cur_form = -1;
         para = in_list(e->name, PARA_EL) ||
                ((e->f & E_LIST) && r->lists == 0);
         if (in_list(e->name, BLOCK_EL)) block(r, para);
@@ -471,6 +556,69 @@ static int attr_hidden(const char *a, const char *ae) {
     return 0;
 }
 
+/* Shorten s to at most max bytes plus "...", never splitting a UTF-8
+ * character (a split one would make the whole page invalid UTF-8). */
+static void utf8_shorten(char *s, size_t max) {
+    size_t n = strlen(s);
+    if (n <= max) return;
+    n = max;
+    while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+    strcpy(s + n, "...");
+}
+
+/* A clickable control (form or image) at the current position. */
+static void emit_control(R *r, const char *label, const char *href) {
+    size_t st;
+    if (!visible(r) || !r->links || r->link_open) return;
+    before_text(r);
+    st = r->o.j;
+    text_str(r, label);
+    if (r->o.j > st) links_add(r->links, st, r->o.j, href);
+}
+
+/* Pick the image URL to offer: srcset's smallest candidate at least 400 px
+ * wide (else its widest), then src, then common lazy-load attributes. */
+static int image_url(const char *a, const char *ae, char *url, size_t urlsz) {
+    char v[2048];
+    url[0] = '\0';
+    if (get_attr(a, ae, "srcset", v, sizeof(v)) && v[0]) {
+        char *p = v, best[2048] = "", widest[2048] = "";
+        long bestw = 0, widw = -1;
+        while (*p) {
+            char *u, *ue, *d;
+            long w = 0;
+            while (*p == ' ' || *p == ',') p++;
+            if (!*p) break;
+            u = p;
+            while (*p && *p != ' ' && *p != ',') p++;
+            ue = p;
+            while (*p == ' ') p++;
+            d = p;
+            while (*p && *p != ',') p++;
+            if (d < p && (p[-1] == 'w' || strchr(d, 'w'))) w = strtol(d, NULL, 10);
+            else w = 1;    /* x descriptor or none */
+            if (ue - u > 0 && (size_t)(ue - u) < sizeof(best)) {
+                if (w >= 400 && (!bestw || w < bestw)) {
+                    memcpy(best, u, (size_t)(ue - u)); best[ue - u] = '\0'; bestw = w;
+                }
+                if (w > widw) { memcpy(widest, u, (size_t)(ue - u)); widest[ue - u] = '\0'; widw = w; }
+            }
+        }
+        snprintf(url, urlsz, "%s", best[0] ? best : widest);
+    }
+    if (!url[0] && get_attr(a, ae, "src", v, sizeof(v)) && v[0] && strncmp(v, "data:", 5) != 0)
+        snprintf(url, urlsz, "%s", v);
+    if (!url[0] && ((get_attr(a, ae, "data-src", v, sizeof(v)) && v[0]) ||
+                    (get_attr(a, ae, "data-lazy-src", v, sizeof(v)) && v[0])))
+        snprintf(url, urlsz, "%s", v);
+    if (!url[0]) return 0;
+    {   /* SVG: Mac OS X 10.4/10.5 cannot draw it */
+        size_t n = strcspn(url, "?#");
+        if (n >= 4 && strncasecmp(url + n - 4, ".svg", 4) == 0) return 0;
+    }
+    return 1;
+}
+
 static void open_tag(R *r, const char *name, const char *a, const char *ae, int selfclose) {
     Elem *e;
     unsigned f = 0, style = 0;
@@ -487,14 +635,88 @@ static void open_tag(R *r, const char *name, const char *a, const char *ae, int 
             int d = find_open(r, "a");
             if (d >= 0) {
                 Elem *l = &r->st[d];
+                char url[2048];
                 l->had_img = 1;
+                long w = get_attr(a, ae, "width", v, sizeof(v)) ? strtol(v, NULL, 10) : 0;
+                long h = get_attr(a, ae, "height", v, sizeof(v)) ? strtol(v, NULL, 10) : 0;
+                if (!l->img && r->links && !(w > 0 && w < 48) && !(h > 0 && h < 48) &&
+                    image_url(a, ae, url, sizeof(url))) {
+                    l->img = (char *)malloc(strlen(PF_HREF_IMAGE) + strlen(url) + 1);
+                    if (l->img) sprintf(l->img, "%s%s", PF_HREF_IMAGE, url);
+                }
                 if (!l->label && get_attr(a, ae, "alt", v, sizeof(v)) && v[0]) {
                     l->label = (char *)malloc(strlen(v) + 1);
                     if (l->label) strcpy(l->label, v);
                 }
             }
+        } else if (r->links && visible(r) && !attr_hidden(a, ae)) {
+            char url[2048], href[2100], label[96];
+            long w = get_attr(a, ae, "width", v, sizeof(v)) ? strtol(v, NULL, 10) : 0;
+            long h = get_attr(a, ae, "height", v, sizeof(v)) ? strtol(v, NULL, 10) : 0;
+            if ((w > 0 && w < 48) || (h > 0 && h < 48)) return;   /* icons, pixels */
+            if (!image_url(a, ae, url, sizeof(url))) return;
+            snprintf(href, sizeof(href), "%s%s", PF_HREF_IMAGE, url);
+            if (get_attr(a, ae, "alt", v, sizeof(v)) && v[0]) {
+                utf8_shorten(v, 67);
+                snprintf(label, sizeof(label), "[image: %.80s]", v);
+            } else {
+                snprintf(label, sizeof(label), "[image]");
+            }
+            emit_control(r, label, href);
         }
         return;
+    }
+    if (strcmp(name, "form") == 0 && r->forms) {
+        int is_get = !get_attr(a, ae, "method", v, sizeof(v)) || !strcasecmp(v, "get") || !v[0];
+        r->cur_form = -1;
+        if (is_get && !r->forms->failed) {
+            Forms *F = r->forms;
+            if (F->n == F->cap) {
+                size_t nc = F->cap ? F->cap * 2 : 4;
+                PfForm *nv = (PfForm *)realloc(F->v, nc * sizeof(PfForm));
+                if (!nv) { F->failed = 1; goto form_done; }
+                F->v = nv;
+                F->cap = nc;
+            }
+            if (!get_attr(a, ae, "action", v, sizeof(v))) v[0] = '\0';
+            F->v[F->n].action = dupstr(v);
+            F->v[F->n].field = NULL;
+            F->v[F->n].hidden = dupstr("");
+            if (!F->v[F->n].action || !F->v[F->n].hidden) {
+                free(F->v[F->n].action); free(F->v[F->n].hidden);
+                F->failed = 1;
+                goto form_done;
+            }
+            r->cur_form = (int)F->n++;
+        }
+    }
+form_done:
+    if (strcmp(name, "input") == 0 && r->forms && r->cur_form >= 0) {
+        PfForm *f = &r->forms->v[r->cur_form];
+        char type[32], nm[256];
+        if (!get_attr(a, ae, "type", type, sizeof(type)) || !type[0]) strcpy(type, "text");
+        if (get_attr(a, ae, "name", nm, sizeof(nm)) && nm[0]) {
+            if (!strcasecmp(type, "hidden") ||
+                ((!strcasecmp(type, "checkbox") || !strcasecmp(type, "radio")) &&
+                 get_attr(a, ae, "checked", NULL, 0))) {
+                if (!get_attr(a, ae, "value", v, sizeof(v)))
+                    strcpy(v, strcasecmp(type, "hidden") ? "on" : "");
+                form_add_pair(&f->hidden, nm, v);
+            } else if (!f->field && (!strcasecmp(type, "text") || !strcasecmp(type, "search") ||
+                                     !strcasecmp(type, "url") || !strcasecmp(type, "email") ||
+                                     !strcasecmp(type, "tel"))) {
+                char label[300], href[48];
+                f->field = dupstr(nm);
+                if (!((get_attr(a, ae, "placeholder", v, sizeof(v)) && v[0]) ||
+                      (get_attr(a, ae, "aria-label", v, sizeof(v)) && v[0]) ||
+                      (get_attr(a, ae, "title", v, sizeof(v)) && v[0])))
+                    strcpy(v, "Search");
+                utf8_shorten(v, 57);
+                snprintf(label, sizeof(label), "[%.70s ...]", v);
+                snprintf(href, sizeof(href), "%s%d", PF_HREF_FORM, r->cur_form);
+                if (f->field) emit_control(r, label, href);
+            }
+        }
     }
     if (strcmp(name, "body") == 0) {   /* body content ends an unclosed <head> */
         int d = find_open(r, "head");
@@ -572,6 +794,7 @@ static void open_tag(R *r, const char *name, const char *a, const char *ae, int 
     e->href = NULL;
     e->label = NULL;
     e->had_img = 0;
+    e->img = NULL;
     e->counter = 0;
     if (!strcmp(name, "a") && get_attr(a, ae, "href", v, sizeof(v)) && v[0]) {
         e->href = (char *)malloc(strlen(v) + 1);
@@ -607,7 +830,7 @@ static int has_reader_root(const char *html, size_t len) {
 /* links == NULL: plain-text mode, links shown inline as "text <URL>".
  * links != NULL: page mode, link spans recorded, no inline URLs. */
 static char *render(const char *html, size_t html_len, Links *links, Spans *spans,
-                    unsigned opts, int *reader_used, size_t *out_len) {
+                    Forms *forms, unsigned opts, int *reader_used, size_t *out_len) {
     R *r;
     size_t i;
     char *text;
@@ -620,6 +843,8 @@ static char *render(const char *html, size_t html_len, Links *links, Spans *span
     r->o.buf = (char *)malloc(r->o.cap);
     if (!r->o.buf) { free(r); return NULL; }
     r->links = links;
+    r->forms = forms;
+    r->cur_form = -1;
     r->spans = spans;
     r->reader = (opts & PF_OPT_READER) && has_reader_root(html, html_len);
     if (reader_used) *reader_used = r->reader;
@@ -709,16 +934,29 @@ static char *render(const char *html, size_t html_len, Links *links, Spans *span
 PfPage *pf_render_page_opts(const char *html, size_t html_len, unsigned opts) {
     Links L;
     Spans S;
+    Forms F;
     PfPage *page = (PfPage *)calloc(1, sizeof(PfPage));
     if (!page) return NULL;
     memset(&L, 0, sizeof(L));
     memset(&S, 0, sizeof(S));
-    page->text = render(html, html_len, &L, &S, opts, &page->reader, &page->text_len);
+    memset(&F, 0, sizeof(F));
+    page->text = render(html, html_len, &L, &S, &F, opts, &page->reader, &page->text_len);
     page->links = L.v;
     page->nlinks = L.n;
     page->spans = S.v;
     page->nspans = S.n;
-    if (!page->text || L.failed || S.failed) {
+    page->forms = F.v;
+    page->nforms = F.n;
+    {   /* a form whose text field never came is not usable: give it "" so
+         * the struct is complete; its link was never emitted */
+        size_t k;
+        for (k = 0; k < page->nforms; k++)
+            if (!page->forms[k].field) {
+                page->forms[k].field = dupstr("");
+                if (!page->forms[k].field) F.failed = 1;
+            }
+    }
+    if (!page->text || L.failed || S.failed || F.failed) {
         pf_page_free(page);
         return NULL;
     }
@@ -743,6 +981,12 @@ void pf_page_free(PfPage *page) {
     for (k = 0; k < page->nlinks; k++) free(page->links[k].href);
     free(page->links);
     free(page->spans);
+    for (k = 0; k < page->nforms; k++) {
+        free(page->forms[k].action);
+        free(page->forms[k].field);
+        free(page->forms[k].hidden);
+    }
+    free(page->forms);
     free(page->text);
     free(page);
 }
@@ -801,7 +1045,7 @@ void pf_page_utf16_ranges(const PfPage *page, unsigned long *starts, unsigned lo
 }
 
 char *pf_strip_html(const char *html, size_t html_len) {
-    return render(html, html_len, NULL, NULL, 0, NULL, NULL);
+    return render(html, html_len, NULL, NULL, NULL, 0, NULL, NULL);
 }
 
 void pf_extract_title(const char *html, size_t len, char *title_buf, size_t bufsz) {
