@@ -27,6 +27,21 @@ switches to the plain Aqua look; the choice is remembered.
 
 ![Classic skin on a Power Mac G5](docs/screens/classic-skin-g5.png)
 
+The 1996 Space Jam website, with its logo tapped in, over TLS 1.3:
+
+![Space Jam 1996 on a Power Mac G5](docs/screens/spacejam-1996-g5.png)
+
+Downloads (Window > Downloads, Option-Cmd-L): pause, resume, and pick up
+where they stopped after a dropped connection or a Quit:
+
+![A paused download](docs/screens/downloads-paused-g5.png)
+![A finished download](docs/screens/downloads-done-g5.png)
+
+Web forms open as a native panel built from the page's fields. It shows
+where the form sends (in red if not HTTPS):
+
+![A form panel](docs/screens/form-panel-g5.png)
+
 The start page, with the Elyan Labs logo (the toolbar logo opens
 elyanlabs.ai):
 
@@ -88,7 +103,21 @@ Find (Cmd-F) and text size:
 - Tap-to-load images: pages show "[image]" controls, and an image loads when
   you click it. Images are decoded straight to window size, at most 640 px
   wide. One 500x743, 104 KB photo raised memory by about 1.3 MB.
-- GET search forms: a "[Search ...]" control opens a small panel.
+- Forms. A search box shows as "[Search ...]" and asks one question. Other
+  forms (logins, text areas, checkboxes, radio buttons, menus) show as
+  "[Form: title]" and open a panel with every field; GET and POST both work.
+  A POST is sent once, on a fresh connection, and never resent from the
+  cache. Forms that upload files say so and are not sent.
+- Downloads. A link to a file (not a page) goes to `~/Downloads`, never
+  overwriting a file ("name 2.zip"). Several can run while you browse, each
+  on its own connection. Pause and Resume use HTTP Range requests, checked
+  with the server's ETag or Last-Modified so a changed file starts over
+  instead of being spliced. A dropped connection resumes by itself (5 tries);
+  downloads running at Quit carry on at the next launch. Tested on the G5: a
+  160 MB file quit at 30 MB and resumed, then paused and resumed, matched the
+  server's MD5.
+- The URL bar completes from History as you type.
+- Windows, with their pages and positions, come back at the next launch.
 - Typing words (not a URL) in the URL bar searches DuckDuckGo's no-JavaScript
   page. Search click-tracking redirects are skipped.
 - Text-only news editions: CNN opens lite.cnn.com (37 KB on the wire, against
@@ -127,6 +156,7 @@ Find (Cmd-F) and text size:
 | Cmd-F, Cmd-G, Shift-Cmd-G | Find, Find Next, Find Previous |
 | Cmd-= / Cmd-- / Cmd-0 | Bigger / Smaller / Actual size text (remembered) |
 | Cmd-D | Bookmark this page |
+| Option-Cmd-L | Downloads window |
 | History menu | The 25 most recent pages (kept between runs, 90 days) |
 
 The Edit menu has Undo, Cut, Copy, Paste and Select All. Bookmarks are stored
@@ -162,6 +192,9 @@ The script:
   minutes on a G5, longer on a G4.
 - Uses the 10.4u SDK (`-mmacosx-version-min=10.4`) if it is installed.
 - Uses `mbedtls_tiger_compat.c` for two functions Tiger lacks.
+- Turns on mbedTLS's pthread locking (`MBEDTLS_THREADING_C` and
+  `MBEDTLS_THREADING_PTHREAD`), because downloads and page loads run TLS on two
+  threads. A library built by an older copy of this script lacks it: rebuild it.
 - Refuses to install the library if the build had implicit function
   declarations.
 - Installs headers and `libmbedtls.a`, `libmbedx509.a`, `libtfpsacrypto.a`
@@ -216,13 +249,14 @@ to build it on the Mac.
 | File | Description |
 |------|-------------|
 | `pocketfox_tiger_gui.m` | Cocoa browser UI (the main program) |
-| `pocketfox_http.c/.h` | HTTP/HTTPS client: redirects, keep-alive, gzip/deflate, cookies |
+| `pocketfox_http.c/.h` | HTTP/HTTPS client: redirects, keep-alive, gzip/deflate, cookies, POST, resumable downloads |
 | `pocketfox_cookies.c/.h` | Cookie jar |
 | `pocketfox_history.c/.h` | History menu store (200 pages, 90 days) |
+| `pocketfox_downloads.m/.h` | Downloads window: resumable downloads, progress, Pause/Resume |
 | `pocketfox_skin.m/.h` | Classic skin artwork: toolbar icons and the loading globe, drawn in code |
 | `pocketfox_cache.c/.h` | Compressed back/forward page cache |
 | `pocketfox_render.c/.h` | HTML to styled text |
-| `pocketfox_ssl_tiger.c`, `pocketfox_ssl.h` | mbedTLS 4.1 wrapper: certificate checks, session resumption |
+| `pocketfox_ssl_tiger.c`, `pocketfox_ssl.h` | mbedTLS 4.1 wrapper: certificate checks, session resumption; thread-safe (mbedTLS is built with `MBEDTLS_THREADING_PTHREAD`) |
 | `pocketfox_cacert.h` | Embedded Mozilla CA bundle |
 | `mbedtls_tiger_compat.c` | Two functions mbedTLS needs that Tiger lacks |
 | `build_mbedtls_tiger.sh`, `build_browser.sh` | The build scripts |
