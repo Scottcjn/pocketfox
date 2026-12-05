@@ -203,8 +203,9 @@ PfDomStatus pf_node_set_data(PfNode *node, const char *data, size_t len);
 char *pf_node_text_content(const PfNode *node, size_t *len);
 
 /* DOM textContent setter: on an element, replaces all children with one
- * text node (or with nothing when len is 0). The old children are destroyed,
- * so JS wrappers attached to them must be dropped first. */
+ * text node (or with nothing when len is 0). The old children are detached,
+ * not destroyed: nodes a script still holds stay valid (user slots kept),
+ * as in a browser. Their memory returns at pf_dom_free(). */
 PfDomStatus pf_node_set_text_content(PfNode *node, const char *text,
                                      size_t len);
 
@@ -251,8 +252,8 @@ PfNode *pf_node_clone(const PfNode *node, int deep);
  * DOM innerHTML setter: parse html as a fragment in the context of this
  * element (so "<td>x" set on a <tr> makes a cell, and markup set on a
  * <script> or <textarea> becomes text) and replace the element's children
- * with the result. The old children are destroyed, so JS wrappers attached
- * to them must be dropped first.
+ * with the result. The old children are detached, not destroyed, exactly
+ * as for pf_node_set_text_content().
  */
 PfDomStatus pf_node_set_inner_html(PfNode *el, const char *html, size_t len);
 

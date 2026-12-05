@@ -443,7 +443,8 @@ static void test_entities_encoding(void) {
 
     d = pf_dom_parse(bad_utf8, sizeof(bad_utf8) - 1, "UTF-8");
     check_text(pf_dom_body(d),
-               "ok \xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd end",
+               /* WHATWG maximal subparts: FF|C3 two, E2 82 one, ED A0 80 three, C0|AF two */
+               "ok \xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd end",
                "invalid, truncated, surrogate and overlong UTF-8 all become U+FFFD");
     CHECK(doc_utf8_ok(d), "tree is valid UTF-8 (broken UTF-8 input)");
     pf_dom_free(d);
@@ -914,6 +915,55 @@ static void test_deep(void) {
     free(b.s);
 }
 
+/* Review fixes: replaced children survive (a script may hold them), one
+ * U+FFFD per maximal invalid UTF-8 run, UTF-16 label aliases. */
+static void test_review_fixes(void) {
+    static const char page[] = "<p id=a><b>old</b> text</p><p id=c><i>x</i></p>";
+    PfDoc *d = pf_dom_parse(page, sizeof(page) - 1, "utf-8");
+    PfNode *p = pf_dom_get_element_by_id(d, "a"), *c = pf_dom_get_element_by_id(d, "c");
+    PfNode *old = pf_node_first_child(p), *old2 = pf_node_first_child(c);
+    int tag = 42;
+    char *t;
+    printf("review fixes\n");
+    pf_node_set_user(old, &tag);
+    CHECK(pf_node_set_inner_html(p, "<em>new</em>", 12) == PF_DOM_OK, "innerHTML replaces children");
+    CHECK(pf_node_parent(old) == NULL, "old child is detached, not destroyed");
+    CHECK(pf_node_user(old) == &tag, "old child keeps its user slot");
+    t = pf_node_text_content(old, NULL);
+    CHECK(t && strcmp(t, "old") == 0, "old child still readable after innerHTML");
+    pf_free(t);
+    CHECK(pf_node_append_child(c, old) == PF_DOM_OK && pf_node_parent(old) == c,
+          "old child can be inserted again");
+    CHECK(pf_node_set_text_content(c, "plain", 5) == PF_DOM_OK, "textContent replaces children");
+    CHECK(pf_node_parent(old2) == NULL && pf_node_parent(old) == NULL, "textContent detaches");
+    t = pf_node_text_content(old2, NULL);
+    CHECK(t && strcmp(t, "x") == 0, "detached child readable after textContent");
+    pf_free(t);
+    pf_dom_free(d);
+
+    {   /* E2 82 is one incomplete sequence: one U+FFFD; C0 and FF are one each */
+        static const char bad[] = "<p id=u>\xe2\x82 X\xf0\x9f\x98 Y\xc0\xaf Z</p>";
+        PfDoc *d2 = pf_dom_parse(bad, sizeof(bad) - 1, "utf-8");
+        char *u = pf_node_text_content(pf_dom_get_element_by_id(d2, "u"), NULL);
+        CHECK(u && strcmp(u, "\xef\xbf\xbd X\xef\xbf\xbd Y\xef\xbf\xbd\xef\xbf\xbd Z") == 0,
+              "one U+FFFD per maximal invalid UTF-8 subpart");
+        pf_free(u);
+        pf_dom_free(d2);
+    }
+    {
+        static const char le[] = "<\0p\0>\0h\0i\0<\0/\0p\0>\0";
+        static const char be[] = "\0<\0p\0>\0h\0i\0<\0/\0p\0>";
+        PfDoc *d3 = pf_dom_parse(le, sizeof(le) - 1, "unicodefeff");
+        PfDoc *d4 = pf_dom_parse(be, sizeof(be) - 1, "unicodeFFFE");
+        char *a3 = pf_node_text_content(pf_dom_body(d3), NULL);
+        char *a4 = pf_node_text_content(pf_dom_body(d4), NULL);
+        CHECK(a3 && strcmp(a3, "hi") == 0 && !pf_dom_charset_unsupported(d3), "label unicodefeff = UTF-16LE");
+        CHECK(a4 && strcmp(a4, "hi") == 0 && !pf_dom_charset_unsupported(d4), "label unicodefffe = UTF-16BE");
+        pf_free(a3); pf_free(a4);
+        pf_dom_free(d3); pf_dom_free(d4);
+    }
+}
+
 static void test_big_page(size_t megabytes, int bench) {
     size_t len = 0, rows = 0, out_len = 0;
     char *html = make_big_page(megabytes * 1024 * 1024, &len, &rows);
@@ -989,6 +1039,7 @@ int main(int argc, char **argv) {
     test_selectors();
     test_null_safety();
     test_deep();
+    test_review_fixes();
     test_big_page(2, 0);
 
     printf("\n%d checks, %d failed\n", checks, fails);

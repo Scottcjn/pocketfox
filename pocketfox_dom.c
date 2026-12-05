@@ -321,7 +321,38 @@ pf_utf8_put(unsigned char *out, unsigned long cp)
 }
 
 /*
- * Copy UTF-8, replacing every byte that is not part of a valid sequence with
+ * Length of the invalid run at p (>= 1): a lead byte plus the continuation
+ * bytes that could still have been part of its sequence (the "maximal
+ * subpart"), so it becomes ONE U+FFFD, as the WHATWG UTF-8 decoder does.
+ */
+static size_t
+pf_utf8_bad_len(const unsigned char *p, size_t len)
+{
+    unsigned char c = p[0], lo = 0x80, hi = 0xBF;
+    size_t need, k;
+
+    if (c >= 0xC2 && c <= 0xDF)      need = 1;
+    else if (c >= 0xE0 && c <= 0xEF) need = 2;
+    else if (c >= 0xF0 && c <= 0xF4) need = 3;
+    else                             return 1;
+
+    if (c == 0xE0) lo = 0xA0;
+    else if (c == 0xED) hi = 0x9F;
+    else if (c == 0xF0) lo = 0x90;
+    else if (c == 0xF4) hi = 0x8F;
+
+    for (k = 1; k <= need && k < len; k++) {
+        if (p[k] < lo || p[k] > hi) {
+            break;
+        }
+        lo = 0x80;
+        hi = 0xBF;
+    }
+    return k > need ? 1 : k;   /* never swallow a run the validator rejected for another reason */
+}
+
+/*
+ * Copy UTF-8, replacing each invalid run (see pf_utf8_bad_len) with
  * U+FFFD. Returns a malloc'd buffer (NUL-terminated) or NULL when out of
  * memory.
  */
@@ -338,7 +369,7 @@ pf_utf8_repair(const unsigned char *p, size_t len, size_t *out_len)
                 return NULL;
             }
             need += 3;
-            i++;
+            i += pf_utf8_bad_len(p + i, len - i);
         }
         else {
             need += n;
@@ -357,7 +388,7 @@ pf_utf8_repair(const unsigned char *p, size_t len, size_t *out_len)
         n = pf_utf8_seq(p + i, len - i);
         if (n == 0) {
             *o++ = 0xEF; *o++ = 0xBF; *o++ = 0xBD;
-            i++;
+            i += pf_utf8_bad_len(p + i, len - i);
         }
         else {
             memcpy(o, p + i, n);
@@ -540,12 +571,13 @@ pf_charset_from_label(const unsigned char *s, size_t len, int from_meta)
 
     if (pf_ieq(s, len, "utf-16le") || pf_ieq(s, len, "utf-16")
         || pf_ieq(s, len, "ucs-2") || pf_ieq(s, len, "unicode")
-        || pf_ieq(s, len, "csunicode") || pf_ieq(s, len, "iso-10646-ucs-2"))
+        || pf_ieq(s, len, "csunicode") || pf_ieq(s, len, "iso-10646-ucs-2")
+        || pf_ieq(s, len, "unicodefeff"))
     {
         return from_meta ? PF_CS_UTF8 : PF_CS_UTF16LE;
     }
 
-    if (pf_ieq(s, len, "utf-16be")) {
+    if (pf_ieq(s, len, "utf-16be") || pf_ieq(s, len, "unicodefffe")) {
         return from_meta ? PF_CS_UTF8 : PF_CS_UTF16BE;
     }
 
@@ -569,6 +601,7 @@ pf_charset_from_meta(const unsigned char *p, size_t len)
         return PF_CS_NONE;
     }
 
+    memset(&em, 0, sizeof(em));   /* destroy after a failed init must see NULLs */
     if (lxb_html_encoding_init(&em) != LXB_STATUS_OK) {
         (void) lxb_html_encoding_destroy(&em, false);
         return PF_CS_NONE;
@@ -1274,11 +1307,17 @@ pf_node_text_content(const PfNode *node, size_t *len)
     return out;
 }
 
+/*
+ * Detach (not destroy) every child: a script may still hold the old nodes
+ * (`const old = el.firstChild; el.innerHTML = ""; old.textContent`), so they
+ * must stay valid, user slots included. Their memory belongs to the
+ * document's pools and is reclaimed by pf_dom_free() (or pf_node_destroy()).
+ */
 static void
-pf_destroy_children(lxb_dom_node_t *parent)
+pf_detach_children(lxb_dom_node_t *parent)
 {
     while (parent->first_child != NULL) {
-        (void) lxb_dom_node_destroy_deep(parent->first_child);
+        lxb_dom_node_remove(parent->first_child);
     }
 }
 
@@ -1306,7 +1345,7 @@ pf_node_set_text_content(PfNode *node, const char *text, size_t len)
     }
 
     if (text == NULL || len == 0) {
-        pf_destroy_children(n);
+        pf_detach_children(n);
         return PF_DOM_OK;
     }
 
@@ -1315,6 +1354,7 @@ pf_node_set_text_content(PfNode *node, const char *text, size_t len)
         return PF_DOM_ERR_MEMORY;
     }
 
+    pf_detach_children(n);   /* lexbor's setter would destroy them */
     status = lxb_dom_node_text_content_set(n, clean, clean_len);
     free(tmp);
 
@@ -1543,6 +1583,7 @@ pf_node_set_inner_html(PfNode *el, const char *html, size_t len)
         return PF_DOM_ERR_MEMORY;
     }
 
+    pf_detach_children(PF_N(el));  /* lexbor's setter would destroy them */
     res = lxb_html_element_inner_html_set((lxb_html_element_t *) el,
                                           clean, clean_len);
     free(tmp);
@@ -1886,7 +1927,8 @@ pf_node_query_selector(PfNode *root, const char *selector, PfNode **out)
     lxb_css_memory_clean(doc->css_mem);
 
     if (status != LXB_STATUS_OK && status != LXB_STATUS_STOP) {
-        return PF_DOM_ERR_INTERNAL;
+        return (status == LXB_STATUS_ERROR_MEMORY_ALLOCATION)
+               ? PF_DOM_ERR_MEMORY : PF_DOM_ERR_INTERNAL;
     }
 
     *out = find.first;
@@ -1935,7 +1977,8 @@ pf_node_query_selector_all(PfNode *root, const char *selector,
 
     if (status != LXB_STATUS_OK && status != LXB_STATUS_STOP) {
         pf_nodelist_free(find.list);
-        return PF_DOM_ERR_INTERNAL;
+        return (status == LXB_STATUS_ERROR_MEMORY_ALLOCATION)
+               ? PF_DOM_ERR_MEMORY : PF_DOM_ERR_INTERNAL;
     }
 
     *out = find.list;
@@ -1975,7 +2018,8 @@ pf_node_matches(PfNode *el, const char *selector, int *out)
     lxb_css_memory_clean(doc->css_mem);
 
     if (status != LXB_STATUS_OK && status != LXB_STATUS_STOP) {
-        return PF_DOM_ERR_INTERNAL;
+        return (status == LXB_STATUS_ERROR_MEMORY_ALLOCATION)
+               ? PF_DOM_ERR_MEMORY : PF_DOM_ERR_INTERNAL;
     }
 
     *out = (find.first != NULL);
