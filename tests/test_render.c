@@ -94,6 +94,10 @@ int main(void) {
     if (strcmp(title, "Hello") != 0) fails++;
 
 
+    expect_absent("<head><link rel=icon href=x></head><title>T</title>", " - ",
+                  "<link> in <head> is not a list item");
+    expect_contains("<ul><li class=a>one<li>two</ul>", " - one", "<li> with attributes still a bullet");
+
     /* 3. page mode: clickable link spans */
     expect_link("<p>Go to <a href=\"/a\">first</a> or <a href=\"/b\">second</a>.</p>",
                 1, "second", "/b", "second of two links: right text and href");

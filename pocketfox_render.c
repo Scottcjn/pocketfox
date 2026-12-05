@@ -237,7 +237,8 @@ static char *render(const char *html, size_t html_len, Links *links, size_t *out
             if (at(html, i, html_len, "<p") || at(html, i, html_len, "<d")) {
                 if (!last_is_nl(&o)) put(&o, '\n');
             }
-            if (at(html, i, html_len, "<li")) {
+            if (at(html, i, html_len, "<li") && i + 3 < html_len &&
+                (html[i + 3] == '>' || is_ws(html[i + 3]))) {   /* not <link> */
                 if (!last_is_nl(&o)) put(&o, '\n');
                 puts_(&o, " - ");
             }

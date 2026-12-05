@@ -177,6 +177,7 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
 - (void)createUI;
 - (void)navigateTo:(NSString *)url pushHistory:(BOOL)push;
 - (void)goAction:(id)sender;
+- (void)openStartURL:(NSString *)url;
 - (void)backAction:(id)sender;
 - (void)forwardAction:(id)sender;
 - (void)addBookmarkAction:(id)sender;
@@ -525,6 +526,13 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
     [self navigateTo:urlString pushHistory:YES];
 }
 
+/* Load a URL given on the command line once the run loop has started. */
+- (void)openStartURL:(NSString *)url {
+    if (url == nil || [url length] == 0) return;
+    [urlField setStringValue:url];
+    [self performSelector:@selector(goAction:) withObject:nil afterDelay:0.0];
+}
+
 - (void)backAction:(id)sender {
     const char *url = history_back(&history);
     if (url) {
@@ -635,6 +643,18 @@ int main(int argc, char *argv[]) {
 
     /* Create UI */
     [app createUI];
+
+    /* Optional start page: PocketFox.app/Contents/MacOS/PocketFox URL.
+     * Arguments starting with "-" are skipped (Finder passes -psn_0_NNN). */
+    {
+        int i;
+        for (i = 1; i < argc; i++) {
+            if (argv[i][0] != '-') {
+                [app openStartURL:[NSString stringWithUTF8String:argv[i]]];
+                break;
+            }
+        }
+    }
 
     /* Run */
     [NSApp run];
