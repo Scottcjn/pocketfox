@@ -4,11 +4,15 @@
  * Features:
  *   - HTTP and HTTPS (via pocketfox_ssl_* for TLS)
  *   - Redirect following (301, 302, 303, 307, 308)
- *   - Chunked transfer encoding decoding
- *   - Content-Length body reading
+ *   - Chunked, Content-Length and close-delimited bodies, with size caps
+ *   - gzip/deflate Content-Encoding (system zlib)
+ *   - Keep-alive: one idle connection is reused for the next request to
+ *     the same server, skipping the TCP and TLS handshakes entirely
+ *   - Stop: a cancel flag checked at least once a second
  *   - gethostbyname DNS (Tiger-compatible, no getaddrinfo)
+ * One fetch runs at a time (a lock serializes callers on any thread).
  *
- * Build: gcc -std=c99 -O2 -c pocketfox_http.c
+ * Build: gcc -std=c99 -O2 -c pocketfox_http.c   (link with -lz)
  */
 
 #include "pocketfox_http.h"
@@ -23,6 +27,10 @@
 #include <netinet/in.h>
 #include <netdb.h>      /* gethostbyname — Tiger-safe */
 #include <arpa/inet.h>
+#include <sys/time.h>
+#include <time.h>
+#include <pthread.h>
+#include <zlib.h>
 
 /* SSL functions from pocketfox_ssl_tiger.c */
 extern PocketFoxSSL *pocketfox_ssl_new(void);
@@ -32,6 +40,10 @@ extern int pocketfox_ssl_read(PocketFoxSSL *ctx, unsigned char *buf, size_t len)
 extern int pocketfox_ssl_write(PocketFoxSSL *ctx, const unsigned char *buf, size_t len);
 extern void pocketfox_ssl_close(PocketFoxSSL *ctx);
 extern const char *pocketfox_ssl_error(PocketFoxSSL *ctx);
+extern void pocketfox_ssl_set_nonblocking_reads(PocketFoxSSL *ctx, int on);
+extern void pocketfox_ssl_set_cancel(PocketFoxSSL *ctx, volatile const int *flag);
+extern int pocketfox_ssl_resumed(PocketFoxSSL *ctx);
+#define POCKETFOX_SSL_TIMEOUT (-2)   /* as in pocketfox_ssl.h */
 
 /* ============================================
  * URL Parser
@@ -82,103 +94,6 @@ int pf_parse_url(const char *url, PfURL *out) {
 }
 
 /* ============================================
- * Plain TCP connection (for HTTP)
- * ============================================ */
-
-typedef struct {
-    int fd;
-} PlainSocket;
-
-static PlainSocket *plain_connect(const char *hostname, int port) {
-    /* Tiger-safe DNS: gethostbyname */
-    struct hostent *he = gethostbyname(hostname);
-    if (!he) return NULL;
-
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return NULL;
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    memcpy(&addr.sin_addr, he->h_addr_list[0], (size_t)he->h_length);
-
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(fd);
-        return NULL;
-    }
-
-    PlainSocket *s = (PlainSocket *)calloc(1, sizeof(PlainSocket));
-    s->fd = fd;
-    return s;
-}
-
-static int plain_write(PlainSocket *s, const void *buf, size_t len) {
-    return (int)send(s->fd, buf, len, 0);
-}
-
-static int plain_read(PlainSocket *s, void *buf, size_t len) {
-    return (int)recv(s->fd, buf, len, 0);
-}
-
-static void plain_close(PlainSocket *s) {
-    if (s) { close(s->fd); free(s); }
-}
-
-/* ============================================
- * Unified I/O (HTTP or HTTPS)
- * ============================================ */
-
-typedef struct {
-    int is_ssl;
-    PocketFoxSSL *ssl;
-    PlainSocket  *plain;
-} Connection;
-
-static Connection *conn_open(const char *host, int port, int use_ssl) {
-    Connection *c = (Connection *)calloc(1, sizeof(Connection));
-    c->is_ssl = use_ssl;
-
-    if (use_ssl) {
-        c->ssl = pocketfox_ssl_new();
-        if (!c->ssl || pocketfox_ssl_connect(c->ssl, host, port) != 0) {
-            if (c->ssl) pocketfox_ssl_free(c->ssl);
-            free(c);
-            return NULL;
-        }
-    } else {
-        c->plain = plain_connect(host, port);
-        if (!c->plain) { free(c); return NULL; }
-    }
-    return c;
-}
-
-static int conn_write(Connection *c, const void *buf, size_t len) {
-    if (c->is_ssl)
-        return pocketfox_ssl_write(c->ssl, (const unsigned char *)buf, len);
-    else
-        return plain_write(c->plain, buf, len);
-}
-
-static int conn_read(Connection *c, void *buf, size_t len) {
-    if (c->is_ssl)
-        return pocketfox_ssl_read(c->ssl, (unsigned char *)buf, len);
-    else
-        return plain_read(c->plain, buf, len);
-}
-
-static void conn_close(Connection *c) {
-    if (!c) return;
-    if (c->is_ssl) {
-        pocketfox_ssl_close(c->ssl);
-        pocketfox_ssl_free(c->ssl);
-    } else {
-        plain_close(c->plain);
-    }
-    free(c);
-}
-
-/* ============================================
  * Header Parsing Helpers
  * ============================================ */
 
@@ -210,51 +125,351 @@ static void extract_header_value(const char *start, char *buf, size_t bufsz) {
 }
 
 /* ============================================
- * Chunked Transfer Decoding
+ * Connections (HTTP or HTTPS), buffered, with keep-alive
  * ============================================ */
 
-static char *decode_chunked(const char *data, size_t data_len, size_t *out_len) {
-    size_t capacity = data_len;
-    char *out = (char *)malloc(capacity + 1);
-    size_t total = 0;
-    size_t pos = 0;
+#define PF_MAX_HEADER   (64 * 1024)
+#define PF_MAX_BODY     (8 * 1024 * 1024)    /* bytes on the wire */
+#define PF_MAX_DECODED  (16 * 1024 * 1024)   /* after decompression */
+#define PF_IDLE_LIMIT   30                   /* seconds with no data */
+#define PF_KEEPALIVE_S  15                   /* reuse an idle connection this long */
 
-    while (pos < data_len) {
-        /* Read chunk size (hex) */
-        unsigned long chunk_size = 0;
-        while (pos < data_len) {
-            char c = data[pos];
-            if (c >= '0' && c <= '9') { chunk_size = chunk_size * 16 + (c - '0'); pos++; }
-            else if (c >= 'a' && c <= 'f') { chunk_size = chunk_size * 16 + (c - 'a' + 10); pos++; }
-            else if (c >= 'A' && c <= 'F') { chunk_size = chunk_size * 16 + (c - 'A' + 10); pos++; }
-            else break;
-        }
+#define IO_TIMEOUT (-2)
 
-        /* Skip to end of chunk header line (\r\n) */
-        while (pos < data_len && data[pos] != '\n') pos++;
-        if (pos < data_len) pos++; /* skip \n */
+typedef struct {
+    int           is_ssl;
+    PocketFoxSSL *ssl;
+    int           fd;            /* plain HTTP */
+    char          host[256];
+    int           port;
+    time_t        idle_since;
+    int           served;        /* responses read on this connection */
+    unsigned char buf[16384];
+    size_t        bpos, blen;
+} Connection;
 
-        if (chunk_size == 0) break; /* Last chunk */
+static Connection          *g_idle = NULL;     /* the one kept-alive connection */
+static volatile const int  *g_cancel = NULL;   /* the running fetch's Stop flag */
+static pthread_mutex_t      g_fetch_lock = PTHREAD_MUTEX_INITIALIZER;
 
-        /* Copy chunk data */
-        if (total + chunk_size > capacity) {
-            capacity = total + chunk_size + 4096;
-            out = (char *)realloc(out, capacity + 1);
-        }
-        size_t to_copy = chunk_size;
-        if (pos + to_copy > data_len) to_copy = data_len - pos;
-        memcpy(out + total, data + pos, to_copy);
-        total += to_copy;
-        pos += to_copy;
+static int stop_requested(void) { return g_cancel && *g_cancel; }
 
-        /* Skip trailing \r\n after chunk */
-        if (pos < data_len && data[pos] == '\r') pos++;
-        if (pos < data_len && data[pos] == '\n') pos++;
+static int plain_connect(const char *hostname, int port) {
+    /* Tiger-safe DNS: gethostbyname (not reentrant, but fetches are
+     * serialized by g_fetch_lock) */
+    struct hostent *he = gethostbyname(hostname);
+    struct sockaddr_in addr;
+    struct timeval tv;
+    int fd;
+    if (!he || he->h_addrtype != AF_INET || he->h_length != 4) return -1;
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    memcpy(&addr.sin_addr, he->h_addr_list[0], 4);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
     }
+    /* Wake up every second while waiting, to notice Stop. */
+    tv.tv_sec = 1;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    {   /* a write to a closed connection must not kill the browser */
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
+    return fd;
+}
 
-    out[total] = '\0';
-    *out_len = total;
-    return out;
+static Connection *conn_open(const char *host, int port, int use_ssl, char *err, size_t errsz) {
+    Connection *c = (Connection *)calloc(1, sizeof(Connection));
+    if (!c) { snprintf(err, errsz, "Out of memory"); return NULL; }
+    c->is_ssl = use_ssl;
+    c->fd = -1;
+    c->port = port;
+    snprintf(c->host, sizeof(c->host), "%s", host);
+    if (use_ssl) {
+        c->ssl = pocketfox_ssl_new();
+        if (!c->ssl) { free(c); snprintf(err, errsz, "Out of memory"); return NULL; }
+        pocketfox_ssl_set_nonblocking_reads(c->ssl, 1);
+        pocketfox_ssl_set_cancel(c->ssl, g_cancel);
+        if (pocketfox_ssl_connect(c->ssl, host, port) != 0) {
+            snprintf(err, errsz, "%s", pocketfox_ssl_error(c->ssl));
+            pocketfox_ssl_free(c->ssl);
+            free(c);
+            return NULL;
+        }
+    } else {
+        c->fd = plain_connect(host, port);
+        if (c->fd < 0) {
+            snprintf(err, errsz, "Connection failed: %s:%d", host, port);
+            free(c);
+            return NULL;
+        }
+    }
+    return c;
+}
+
+static void conn_close(Connection *c) {
+    if (!c) return;
+    if (c->is_ssl) {
+        pocketfox_ssl_close(c->ssl);   /* also saves the TLS session */
+        pocketfox_ssl_free(c->ssl);
+    } else if (c->fd >= 0) {
+        close(c->fd);
+    }
+    free(c);
+}
+
+static int conn_write_all(Connection *c, const char *buf, size_t len) {
+    if (c->is_ssl)
+        return pocketfox_ssl_write(c->ssl, (const unsigned char *)buf, len) == (int)len ? 0 : -1;
+    while (len > 0) {
+        ssize_t n = send(c->fd, buf, len, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        buf += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+/* One read from the network: >0 bytes, 0 end of stream, -1 error,
+ * IO_TIMEOUT when a second passed with no data. */
+static int conn_read_raw(Connection *c, unsigned char *buf, size_t len) {
+    if (c->is_ssl) {
+        int n = pocketfox_ssl_read(c->ssl, buf, len);
+        if (n == POCKETFOX_SSL_TIMEOUT) return IO_TIMEOUT;
+        return n < 0 ? -1 : n;
+    } else {
+        ssize_t n = recv(c->fd, buf, len, 0);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return IO_TIMEOUT;
+        return n < 0 ? -1 : (int)n;
+    }
+}
+
+/* Refill the buffer. 1 = data, 0 = end of stream, -1 = error/stopped/timed out
+ * (err says which). */
+static int conn_fill(Connection *c, char *err, size_t errsz) {
+    int idle = 0;
+    c->bpos = c->blen = 0;
+    for (;;) {
+        int n;
+        if (stop_requested()) { snprintf(err, errsz, "Stopped"); return -1; }
+        n = conn_read_raw(c, c->buf, sizeof(c->buf));
+        if (n > 0) { c->blen = (size_t)n; return 1; }
+        if (n == 0) return 0;
+        if (n == IO_TIMEOUT) {
+            if (++idle >= PF_IDLE_LIMIT) { snprintf(err, errsz, "The server stopped responding"); return -1; }
+            continue;
+        }
+        snprintf(err, errsz, "Connection error while reading");
+        return -1;
+    }
+}
+
+/* ============================================
+ * Growable buffer with a hard cap
+ * ============================================ */
+
+typedef struct {
+    char  *p;
+    size_t n, cap, max;
+    int    over;          /* hit max: the rest was dropped */
+} Buf;
+
+static int buf_add(Buf *b, const void *data, size_t len) {
+    if (b->over) return 0;
+    if (len > b->max - b->n) {     /* keep what fits, then stop */
+        len = b->max - b->n;
+        b->over = 1;
+    }
+    if (b->n + len + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 16384;
+        char *np;
+        while (nc < b->n + len + 1) nc *= 2;
+        if (nc > b->max + 1) nc = b->max + 1;
+        np = (char *)realloc(b->p, nc);
+        if (!np) return -1;
+        b->p = np;
+        b->cap = nc;
+    }
+    memcpy(b->p + b->n, data, len);
+    b->n += len;
+    b->p[b->n] = '\0';
+    return 0;
+}
+
+/* Read one line (without CR/LF) of at most maxlen bytes. 1 ok, 0 end of
+ * stream before a full line, -1 error or too long. */
+static int read_line(Connection *c, char *line, size_t maxlen, char *err, size_t errsz) {
+    size_t n = 0;
+    for (;;) {
+        if (c->bpos == c->blen) {
+            int r = conn_fill(c, err, errsz);
+            if (r <= 0) return r;
+        }
+        while (c->bpos < c->blen) {
+            char ch = (char)c->buf[c->bpos++];
+            if (ch == '\n') {
+                if (n > 0 && line[n - 1] == '\r') n--;
+                line[n] = '\0';
+                return 1;
+            }
+            if (n + 1 >= maxlen) { snprintf(err, errsz, "Malformed response (line too long)"); return -1; }
+            line[n++] = ch;
+        }
+    }
+}
+
+/* Append exactly len body bytes (len == (size_t)-1: until end of stream). */
+static int read_body(Connection *c, Buf *b, size_t len, char *err, size_t errsz) {
+    int until_eof = (len == (size_t)-1);
+    while (until_eof || len > 0) {
+        size_t avail, take;
+        if (c->bpos == c->blen) {
+            int r = conn_fill(c, err, errsz);
+            if (r < 0) return -1;
+            if (r == 0) {
+                if (until_eof) return 0;
+                snprintf(err, errsz, "Connection closed before the page finished");
+                return -1;
+            }
+        }
+        avail = c->blen - c->bpos;
+        take = (!until_eof && len < avail) ? len : avail;
+        if (buf_add(b, c->buf + c->bpos, take) != 0) { snprintf(err, errsz, "Out of memory"); return -1; }
+        c->bpos += take;
+        if (!until_eof) len -= take;
+        if (b->over) return 0;     /* cap reached; caller marks it truncated */
+    }
+    return 0;
+}
+
+/* Chunked transfer coding (RFC 9112 section 7.1). */
+static int read_chunked(Connection *c, Buf *b, char *err, size_t errsz) {
+    char line[1024];
+    for (;;) {
+        unsigned long size = 0;
+        const char *p;
+        int digits = 0;
+        if (read_line(c, line, sizeof(line), err, errsz) != 1) {
+            if (!err[0]) snprintf(err, errsz, "Connection closed inside a chunk header");
+            return -1;
+        }
+        for (p = line; *p; p++) {
+            int v;
+            if (*p >= '0' && *p <= '9') v = *p - '0';
+            else if (*p >= 'a' && *p <= 'f') v = *p - 'a' + 10;
+            else if (*p >= 'A' && *p <= 'F') v = *p - 'A' + 10;
+            else break;
+            if (size > (PF_MAX_BODY >> 4)) { snprintf(err, errsz, "Chunk too large"); return -1; }
+            size = size * 16 + (unsigned long)v;
+            digits++;
+        }
+        if (!digits || (*p && *p != ';' && *p != ' ' && *p != '\t')) {
+            snprintf(err, errsz, "Malformed chunk size");
+            return -1;
+        }
+        if (size == 0) {
+            /* trailer fields, then an empty line */
+            do {
+                if (read_line(c, line, sizeof(line), err, errsz) != 1) {
+                    if (!err[0]) snprintf(err, errsz, "Connection closed inside the trailer");
+                    return -1;
+                }
+            } while (line[0] != '\0');
+            return 0;
+        }
+        if (read_body(c, b, (size_t)size, err, errsz) != 0) return -1;
+        if (b->over) return 0;
+        if (read_line(c, line, sizeof(line), err, errsz) != 1 || line[0] != '\0') {
+            if (!err[0]) snprintf(err, errsz, "Malformed chunk ending");
+            return -1;
+        }
+    }
+}
+
+/* ============================================
+ * Content-Encoding: gzip / deflate (zlib)
+ * ============================================ */
+
+/* Inflate src into a new buffer. wbits: 15+32 = zlib or gzip (auto),
+ * -15 = raw deflate. Returns 0 ok, 1 output over the cap (truncated),
+ * -1 bad data. */
+static int inflate_to(const char *src, size_t len, int wbits, Buf *out) {
+    z_stream z;
+    unsigned char tmp[16384];
+    int ret;
+    memset(&z, 0, sizeof(z));
+    if (inflateInit2(&z, wbits) != Z_OK) return -1;
+    z.next_in = (Bytef *)src;
+    z.avail_in = (uInt)len;
+    do {
+        z.next_out = tmp;
+        z.avail_out = sizeof(tmp);
+        ret = inflate(&z, Z_NO_FLUSH);
+        if (ret != Z_OK && ret != Z_STREAM_END) {
+            /* Z_BUF_ERROR with no input left: the stream was cut short.
+             * Keep what decoded (a truncated page beats none). */
+            if (ret == Z_BUF_ERROR && z.avail_in == 0 && out->n > 0) break;
+            inflateEnd(&z);
+            return -1;
+        }
+        if (buf_add(out, tmp, sizeof(tmp) - z.avail_out) != 0) { inflateEnd(&z); return -1; }
+        if (out->over) { inflateEnd(&z); return 1; }
+    } while (ret != Z_STREAM_END && (z.avail_in > 0 || z.avail_out == 0));
+    /* A gzip member followed by more members is rare for web pages; the
+     * first member is the page. */
+    inflateEnd(&z);
+    return 0;
+}
+
+static int decode_content(HttpResponse *resp, Buf *body, const char *enc) {
+    Buf out;
+    int r;
+    memset(&out, 0, sizeof(out));
+    out.max = PF_MAX_DECODED;
+    if (body->n == 0) return 0;
+    r = inflate_to(body->p, body->n, 15 + 32, &out);
+    if (r < 0 && strncasecmp(enc, "deflate", 7) == 0) {
+        /* Some servers send raw deflate for "deflate". */
+        free(out.p);
+        memset(&out, 0, sizeof(out));
+        out.max = PF_MAX_DECODED;
+        r = inflate_to(body->p, body->n, -15, &out);
+    }
+    if (r < 0) {
+        free(out.p);
+        snprintf(resp->error, sizeof(resp->error),
+                 "Could not decompress the page (%s)", enc);
+        return -1;
+    }
+    if (r == 1) resp->truncated = 1;
+    free(body->p);
+    *body = out;
+    return 0;
+}
+
+/* Does a comma-separated header value contain token (case-insensitive)? */
+static int header_has_token(const char *headers, const char *name, const char *token) {
+    const char *v = find_header(headers, name);
+    char val[256], *p;
+    size_t tl = strlen(token);
+    if (!v) return 0;
+    extract_header_value(v, val, sizeof(val));
+    for (p = val; *p; ) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (strncasecmp(p, token, tl) == 0 &&
+            (p[tl] == '\0' || p[tl] == ',' || p[tl] == ' ' || p[tl] == ';' || p[tl] == '\t'))
+            return 1;
+        while (*p && *p != ',') p++;
+    }
+    return 0;
 }
 
 /* ============================================
@@ -391,119 +606,208 @@ finish_absolute:
  * Main HTTP Fetch
  * ============================================ */
 
+/* Send the request and read the response on c. Returns 0 if a response was
+ * read (resp filled, *reusable says whether c can serve another request),
+ * 1 if c turned out to be dead before any response byte (a kept-alive
+ * connection the server had closed: retry on a new one), -1 on error. */
+static int exchange(Connection *c, const PfURL *u, HttpResponse *resp, int *reusable) {
+    char request[4096], hostport[300], line[8192];
+    Buf head, body;
+    int status = 0, chunked, has_len, minor = 1, got_any = 0;
+    size_t clen = 0;
+    const char *v;
+
+    *reusable = 0;
+    if ((strcmp(u->scheme, "https") == 0 && u->port == 443) ||
+        (strcmp(u->scheme, "http") == 0 && u->port == 80))
+        snprintf(hostport, sizeof(hostport), "%s", u->host);
+    else
+        snprintf(hostport, sizeof(hostport), "%s:%d", u->host, u->port);
+    /* gzip/deflate: pages arrive 3-10x smaller, so there is that much less
+     * to receive and decrypt; zlib inflates far faster than a G4 decrypts. */
+    if (snprintf(request, sizeof(request),
+                 "GET %s HTTP/1.1\r\n"
+                 "Host: %s\r\n"
+                 "User-Agent: PocketFox/3.0 (Macintosh; PPC Mac OS X)\r\n"
+                 "Accept: text/html, application/xhtml+xml, text/plain;q=0.9, */*;q=0.5\r\n"
+                 "Accept-Encoding: gzip, deflate\r\n"
+                 "Accept-Language: en\r\n"
+                 "Connection: keep-alive\r\n\r\n",
+                 u->path, hostport) >= (int)sizeof(request)) {
+        snprintf(resp->error, sizeof(resp->error), "URL too long");
+        return -1;
+    }
+    if (conn_write_all(c, request, strlen(request)) != 0) {
+        if (c->served > 0) return 1;
+        snprintf(resp->error, sizeof(resp->error), "Could not send the request");
+        return -1;
+    }
+
+    /* Status line and headers; skip 1xx interim responses. */
+    memset(&head, 0, sizeof(head));
+    head.max = PF_MAX_HEADER;
+    for (;;) {
+        int r = read_line(c, line, sizeof(line), resp->error, sizeof(resp->error));
+        if (r != 1) {
+            free(head.p);
+            if (!got_any && c->served > 0 && !stop_requested()) { resp->error[0] = '\0'; return 1; }
+            if (!resp->error[0]) snprintf(resp->error, sizeof(resp->error),
+                                          got_any ? "Connection closed inside the headers"
+                                                  : "Empty response from server");
+            return -1;
+        }
+        got_any = 1;
+        if (head.n == 0) {
+            if (strlen(line) < 12 || strncmp(line, "HTTP/1.", 7) != 0 || line[8] != ' ') {
+                snprintf(resp->error, sizeof(resp->error), "Not an HTTP response");
+                return -1;
+            }
+            minor = line[7] - '0';
+            status = atoi(line + 9);
+        }
+        if (line[0] == '\0') {
+            if (status >= 100 && status < 200) {   /* 100 Continue etc. */
+                head.n = 0;
+                continue;
+            }
+            break;
+        }
+        if (buf_add(&head, line, strlen(line)) != 0 || buf_add(&head, "\n", 1) != 0 || head.over) {
+            free(head.p);
+            snprintf(resp->error, sizeof(resp->error), "Response headers too large");
+            return -1;
+        }
+    }
+    resp->headers = head.p ? head.p : (char *)calloc(1, 1);
+    resp->status_code = status;
+    v = find_header(resp->headers, "Content-Type");
+    if (v) extract_header_value(v, resp->content_type, sizeof(resp->content_type));
+
+    /* Body framing (RFC 9112 section 6.3) */
+    memset(&body, 0, sizeof(body));
+    body.max = PF_MAX_BODY;
+    chunked = header_has_token(resp->headers, "Transfer-Encoding", "chunked");
+    v = find_header(resp->headers, "Content-Length");
+    has_len = 0;
+    if (v && !chunked) {
+        char num[32], *end;
+        unsigned long n;
+        extract_header_value(v, num, sizeof(num));
+        n = strtoul(num, &end, 10);
+        if (end != num) { has_len = 1; clen = (size_t)n; }
+    }
+    if (status == 204 || status == 304) {
+        /* no body */
+    } else if (chunked) {
+        if (read_chunked(c, &body, resp->error, sizeof(resp->error)) != 0) goto fail;
+    } else if (has_len) {
+        if (read_body(c, &body, clen, resp->error, sizeof(resp->error)) != 0) goto fail;
+    } else {
+        if (read_body(c, &body, (size_t)-1, resp->error, sizeof(resp->error)) != 0) goto fail;
+        has_len = -1;    /* close-delimited: the connection is used up */
+    }
+    resp->wire_len = body.n;
+    if (body.over) resp->truncated = 1;
+    c->served++;
+    *reusable = !body.over && has_len != -1 && minor >= 1 &&
+                !header_has_token(resp->headers, "Connection", "close");
+
+    v = find_header(resp->headers, "Content-Encoding");
+    if (v) {
+        char enc[64];
+        extract_header_value(v, enc, sizeof(enc));
+        if (strncasecmp(enc, "gzip", 4) == 0 || strncasecmp(enc, "x-gzip", 6) == 0 ||
+            strncasecmp(enc, "deflate", 7) == 0) {
+            if (decode_content(resp, &body, enc) != 0) {   /* error set; empty body */
+                free(body.p);
+                memset(&body, 0, sizeof(body));
+            }
+        } else if (strcasecmp(enc, "identity") != 0) {
+            snprintf(resp->error, sizeof(resp->error), "Unsupported Content-Encoding: %s", enc);
+            free(body.p);
+            memset(&body, 0, sizeof(body));
+        }
+    }
+    if (!body.p) body.p = (char *)calloc(1, 1);
+    if (!body.p) { snprintf(resp->error, sizeof(resp->error), "Out of memory"); return -1; }
+    resp->body = body.p;
+    resp->body_len = body.n;
+    return 0;
+
+fail:
+    free(body.p);
+    return -1;
+}
+
 static HttpResponse *http_fetch_single(const char *url) {
     HttpResponse *resp = (HttpResponse *)calloc(1, sizeof(HttpResponse));
+    PfURL parsed;
+    int use_ssl, attempt;
+    if (!resp) return NULL;
     strncpy(resp->final_url, url, sizeof(resp->final_url) - 1);
 
-    PfURL parsed;
     if (!pf_parse_url(url, &parsed)) {
         snprintf(resp->error, sizeof(resp->error), "Invalid URL: %s", url);
         resp->status_code = -1;
         return resp;
     }
-
-    int use_ssl = (strcmp(parsed.scheme, "https") == 0);
-
+    use_ssl = (strcmp(parsed.scheme, "https") == 0);
     fprintf(stderr, "[PocketFox] %s %s:%d%s\n",
             use_ssl ? "HTTPS" : "HTTP", parsed.host, parsed.port, parsed.path);
 
-    Connection *conn = conn_open(parsed.host, parsed.port, use_ssl);
-    if (!conn) {
-        snprintf(resp->error, sizeof(resp->error),
-                 "Connection failed: %s:%d", parsed.host, parsed.port);
-        resp->status_code = -1;
-        return resp;
-    }
+    for (attempt = 0; attempt < 2; attempt++) {
+        Connection *c = NULL;
+        int reusable = 0, r;
 
-    /* Send HTTP request */
-    char request[4096];
-    snprintf(request, sizeof(request),
-             "GET %s HTTP/1.1\r\n"
-             "Host: %s\r\n"
-             "User-Agent: PocketFox/2.0 (PowerPC; Mac OS X Tiger)\r\n"
-             "Accept: text/html, application/xhtml+xml, text/plain, */*\r\n"
-             "Accept-Encoding: identity\r\n"
-             "Connection: close\r\n\r\n",
-             parsed.path, parsed.host);
-
-    conn_write(conn, request, strlen(request));
-
-    /* Read full response */
-    size_t total = 0;
-    size_t capacity = 65536;
-    char *raw = (char *)malloc(capacity);
-
-    while (1) {
-        if (total + 4096 > capacity) {
-            capacity *= 2;
-            raw = (char *)realloc(raw, capacity);
+        /* Reuse the kept-alive connection if it is to this server and fresh. */
+        if (g_idle) {
+            if (g_idle->is_ssl == use_ssl && g_idle->port == parsed.port &&
+                strcasecmp(g_idle->host, parsed.host) == 0 &&
+                time(NULL) - g_idle->idle_since < PF_KEEPALIVE_S && attempt == 0) {
+                c = g_idle;
+                resp->reused = 1;
+            } else {
+                conn_close(g_idle);
+            }
+            g_idle = NULL;
         }
-        int n = conn_read(conn, raw + total, 4096);
-        if (n <= 0) break;
-        total += n;
-    }
-    raw[total] = '\0';
-    conn_close(conn);
+        if (!c) {
+            resp->reused = 0;
+            c = conn_open(parsed.host, parsed.port, use_ssl, resp->error, sizeof(resp->error));
+            if (!c) {
+                if (stop_requested()) snprintf(resp->error, sizeof(resp->error), "Stopped");
+                resp->status_code = -1;
+                return resp;
+            }
+        }
+        if (c->is_ssl) {
+            pocketfox_ssl_set_cancel(c->ssl, g_cancel);
+            if (!resp->reused) resp->tls_resumed = pocketfox_ssl_resumed(c->ssl);
+        }
 
-    if (total == 0) {
-        snprintf(resp->error, sizeof(resp->error), "Empty response from server");
-        resp->status_code = -1;
-        free(raw);
-        return resp;
-    }
-
-    /* Split headers and body */
-    char *body_start = strstr(raw, "\r\n\r\n");
-    size_t header_len;
-    if (body_start) {
-        header_len = body_start - raw;
-        body_start += 4;
-    } else {
-        body_start = strstr(raw, "\n\n");
-        if (body_start) {
-            header_len = body_start - raw;
-            body_start += 2;
+        r = exchange(c, &parsed, resp, &reusable);
+        if (r == 1) {              /* stale kept-alive connection: once more, fresh */
+            conn_close(c);
+            free(resp->headers);
+            resp->headers = NULL;
+            continue;
+        }
+        if (r == 0 && reusable) {
+            if (c->is_ssl) pocketfox_ssl_set_cancel(c->ssl, NULL);
+            c->idle_since = time(NULL);
+            c->bpos = c->blen = 0;
+            g_idle = c;
         } else {
-            header_len = total;
-            body_start = raw + total;
+            conn_close(c);
         }
+        if (r < 0) {
+            resp->status_code = -1;
+            if (stop_requested()) snprintf(resp->error, sizeof(resp->error), "Stopped");
+        }
+        return resp;
     }
-
-    /* Copy headers */
-    resp->headers = (char *)malloc(header_len + 1);
-    memcpy(resp->headers, raw, header_len);
-    resp->headers[header_len] = '\0';
-
-    /* Parse status code: "HTTP/1.x NNN" */
-    const char *sp = strchr(resp->headers, ' ');
-    if (sp) resp->status_code = atoi(sp + 1);
-
-    /* Parse Content-Type */
-    const char *ct = find_header(resp->headers, "Content-Type");
-    if (ct) extract_header_value(ct, resp->content_type, sizeof(resp->content_type));
-
-    /* Check for chunked transfer */
-    const char *te = find_header(resp->headers, "Transfer-Encoding");
-    int is_chunked = 0;
-    if (te) {
-        char te_val[64];
-        extract_header_value(te, te_val, sizeof(te_val));
-        if (strncasecmp(te_val, "chunked", 7) == 0) is_chunked = 1;
-    }
-
-    /* Extract body */
-    size_t raw_body_len = total - (body_start - raw);
-
-    if (is_chunked) {
-        resp->body = decode_chunked(body_start, raw_body_len, &resp->body_len);
-    } else {
-        resp->body = (char *)malloc(raw_body_len + 1);
-        memcpy(resp->body, body_start, raw_body_len);
-        resp->body[raw_body_len] = '\0';
-        resp->body_len = raw_body_len;
-    }
-
-    free(raw);
+    snprintf(resp->error, sizeof(resp->error), "The server closed the connection");
+    resp->status_code = -1;
     return resp;
 }
 
@@ -511,12 +815,10 @@ static HttpResponse *http_fetch_single(const char *url) {
  * Public API: Fetch with redirect following
  * ============================================ */
 
-HttpResponse *http_fetch(const char *url, int max_redirects) {
+static HttpResponse *fetch_locked(const char *url, int max_redirects) {
     char current_url[2048];
-    strncpy(current_url, url, sizeof(current_url) - 1);
-    current_url[sizeof(current_url) - 1] = '\0';
-
     int redirects = 0;
+    snprintf(current_url, sizeof(current_url), "%s", url);
 
     while (1) {
         HttpResponse *resp = http_fetch_single(current_url);
@@ -526,44 +828,61 @@ HttpResponse *http_fetch(const char *url, int max_redirects) {
 
         /* Check for redirect */
         if (resp->status_code >= 301 && resp->status_code <= 308 &&
-            resp->status_code != 304 && resp->status_code != 305) {
+            resp->status_code != 304 && resp->status_code != 305 &&
+            resp->status_code != 306 && resp->headers) {
+            const char *loc;
+            char location[2048], resolved[2048];
 
             if (redirects >= max_redirects) {
                 snprintf(resp->error, sizeof(resp->error),
                          "Too many redirects (%d)", redirects);
                 return resp;
             }
-
-            const char *loc = find_header(resp->headers, "Location");
+            loc = find_header(resp->headers, "Location");
             if (!loc) {
                 snprintf(resp->error, sizeof(resp->error),
                          "Redirect %d but no Location header", resp->status_code);
                 return resp;
             }
-
-            char location[2048];
             extract_header_value(loc, location, sizeof(location));
-
-            char resolved[2048];
             if (pf_resolve_url(current_url, location, resolved, sizeof(resolved)) != PF_URL_OK) {
                 snprintf(resp->error, sizeof(resp->error),
                          "Redirect %d to an unsupported URL: %.200s", resp->status_code, location);
                 resp->status_code = -1;
                 return resp;
             }
-
-            fprintf(stderr, "[PocketFox] Redirect %d -> %s\n",
-                    resp->status_code, resolved);
-
+            fprintf(stderr, "[PocketFox] Redirect %d -> %s\n", resp->status_code, resolved);
             http_response_free(resp);
-            strncpy(current_url, resolved, sizeof(current_url) - 1);
+            snprintf(current_url, sizeof(current_url), "%s", resolved);
             redirects++;
             continue;
         }
 
-        strncpy(resp->final_url, current_url, sizeof(resp->final_url) - 1);
+        snprintf(resp->final_url, sizeof(resp->final_url), "%s", current_url);
         return resp;
     }
+}
+
+HttpResponse *http_fetch_cancellable(const char *url, int max_redirects,
+                                     volatile const int *cancel) {
+    HttpResponse *resp;
+    pthread_mutex_lock(&g_fetch_lock);
+    g_cancel = cancel;
+    resp = fetch_locked(url, max_redirects);
+    g_cancel = NULL;
+    pthread_mutex_unlock(&g_fetch_lock);
+    return resp;
+}
+
+HttpResponse *http_fetch(const char *url, int max_redirects) {
+    return http_fetch_cancellable(url, max_redirects, NULL);
+}
+
+void http_close_idle(void) {
+    pthread_mutex_lock(&g_fetch_lock);
+    conn_close(g_idle);
+    g_idle = NULL;
+    pthread_mutex_unlock(&g_fetch_lock);
 }
 
 void http_response_free(HttpResponse *resp) {

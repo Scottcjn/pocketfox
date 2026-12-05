@@ -21,6 +21,10 @@ typedef struct {
     char  content_type[128]; /* Content-Type header value */
     int   redirect_count;    /* How many redirects followed */
     char  error[512];        /* Error message if failed */
+    size_t wire_len;         /* Body bytes received (before decompression) */
+    int   reused;            /* 1: sent on a kept-alive connection */
+    int   tls_resumed;       /* 1: new TLS connection resumed a saved session */
+    int   truncated;         /* 1: body hit the size cap and was cut */
 } HttpResponse;
 
 /* Fetch a URL, following up to max_redirects redirects.
@@ -28,6 +32,16 @@ typedef struct {
  * and Content-Length.
  * Caller must free the response with http_response_free(). */
 HttpResponse *http_fetch(const char *url, int max_redirects);
+
+/* As http_fetch, but gives up within about a second once *cancel becomes
+ * nonzero (error "Stopped"). Safe to call from any thread: fetches are
+ * serialized, and a fetch waiting for the lock waits for the one before. */
+HttpResponse *http_fetch_cancellable(const char *url, int max_redirects,
+                                     volatile const int *cancel);
+
+/* Close the kept-alive connection, if any (e.g. at quit, which also saves
+ * its TLS session). */
+void http_close_idle(void);
 
 /* Free an HttpResponse */
 void http_response_free(HttpResponse *resp);

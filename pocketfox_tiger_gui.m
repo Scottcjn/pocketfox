@@ -2,21 +2,14 @@
  * PocketFox Browser - Web Browser for PowerPC Tiger / Leopard
  *
  * Features:
- *   - HTTPS via embedded mbedTLS (TLS 1.2)
- *   - HTTP via plain sockets
- *   - Redirect following (301/302/307)
- *   - Chunked transfer decoding
- *   - Clickable links (resolved against the page URL, RFC 3986)
- *   - Back/Forward navigation
- *   - Bookmarks
- *   - Status bar with connection info
- *   - View Source mode
+ *   - HTTPS via mbedTLS 4.1 LTS (TLS 1.3 and 1.2), sessions resumed
+ *   - HTTP via plain sockets, keep-alive, gzip/deflate
+ *   - Pages load on a background thread; Stop (Cmd-.) works mid-load
+ *   - Reader mode, styled text, clickable links (RFC 3986 resolution)
+ *   - Back/Forward from a compressed in-memory page cache
+ *   - Bookmarks, View Source, status bar showing what each page cost
  *
- * Build on Tiger:
- *   gcc -arch ppc -O2 -mcpu=7450 -framework Cocoa -DHAVE_MBEDTLS \
- *       -I./mbedtls-2.28.8/include -o PocketFox \
- *       pocketfox_tiger_gui.m pocketfox_http.c pocketfox_render.c pocketfox_ssl_tiger.c \
- *       -L./mbedtls-2.28.8/library -lmbedtls -lmbedx509 -lmbedcrypto
+ * Build: ./build_mbedtls_tiger.sh && ./build_browser.sh
  */
 
 #import <Cocoa/Cocoa.h>
@@ -24,8 +17,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <sys/time.h>
 #include "pocketfox_http.h"
 #include "pocketfox_render.h"
+#include "pocketfox_cache.h"
 
 /* Forward declarations from pocketfox_ssl_tiger.c */
 extern int pocketfox_ssl_init(void);
@@ -159,6 +154,17 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
  * Application Controller
  * ============================================ */
 
+/* One page load running on a background thread. The thread owns nothing
+ * here after it hands the job back; the main thread frees it. */
+typedef struct {
+    char          url[2048];
+    volatile int  cancel;       /* set by Stop or by a newer navigation */
+    int           gen;          /* loadGen when started */
+    BOOL          push;
+    double        started;
+    HttpResponse *resp;
+} PfLoad;
+
 @interface PocketFoxApp : NSObject {
     NSWindow     *window;
     NSTextField  *urlField;
@@ -174,6 +180,8 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
     char          pageTitle[256];
     int           viewSource;
     int           readerMode;   /* show only <main>/<article> when the page has one */
+    PfLoad       *currentLoad;  /* the load in progress, or NULL */
+    int           loadGen;      /* bumped per navigation; stale results are dropped */
 }
 - (void)createUI;
 - (void)navigateTo:(NSString *)url pushHistory:(BOOL)push;
@@ -190,6 +198,12 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
 - (void)setStatus:(NSString *)text;
 - (int)showRenderedHTML:(const char *)body length:(size_t)len baseURL:(const char *)base;
 - (BOOL)textView:(NSTextView *)tv clickedOnLink:(id)link atIndex:(unsigned)charIndex;
+- (void)setLoading:(BOOL)loading;
+- (void)loadThread:(NSValue *)v;
+- (void)loadDone:(NSValue *)v;
+- (void)stopAction:(id)sender;
+- (void)showResponse:(HttpResponse *)resp push:(BOOL)push requested:(const char *)requested
+                note:(NSString *)note seconds:(double)secs;
 @end
 
 @implementation PocketFoxApp
@@ -318,15 +332,13 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
         @"  |_|   \\___/ \\___|_|\\_\\___|\\__|_|  \\___/_/\\_\\\n"
         @"\n"
         @"  Modern HTTPS on PowerPC Mac OS X Tiger\n"
-        @"  Version 2.0 — TLS 1.2 via mbedTLS 2.28\n\n"
+        @"  Version 3.0 — TLS 1.3 via mbedTLS 4.1 LTS\n\n"
         @"  Enter a URL and press Go (or Return).\n\n"
         @"  Features:\n"
-        @"    - TLS 1.2 (HTTPS) and plain HTTP\n"
-        @"    - Redirect following (301/302/307)\n"
-        @"    - Chunked transfer decoding\n"
-        @"    - Clickable links\n"
-        @"    - Back/Forward navigation\n"
-        @"    - Bookmarks\n"
+        @"    - TLS 1.3 and 1.2 (HTTPS) and plain HTTP\n"
+        @"    - Reader Mode (Cmd+R): just the article\n"
+        @"    - Clickable links, Back/Forward, Bookmarks\n"
+        @"    - Stop (Cmd+.) while a page loads\n"
         @"    - View Source (Cmd+U)\n\n"
         @"  Try:  example.com  |  info.cern.ch  |  wttr.in/Paris\n\n"
         @"  github.com/Scottcjn/pocketfox\n"];
@@ -363,49 +375,126 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
     [statusBar display];
 }
 
+static double now_s(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec + tv.tv_usec / 1e6;
+}
+
+static NSString *kb(size_t n) {
+    return n >= 1024 ? [NSString stringWithFormat:@"%lu KB", (unsigned long)((n + 512) / 1024)]
+                     : [NSString stringWithFormat:@"%lu bytes", (unsigned long)n];
+}
+
+- (void)setLoading:(BOOL)loading {
+    [goBtn setTitle:loading ? @"Stop" : @"Go"];
+}
+
 - (void)navigateTo:(NSString *)urlString pushHistory:(BOOL)push {
+    PfLoad *job;
+    HttpResponse *cached;
+    const char *url;
+
     /* Add scheme if missing */
     if (![urlString hasPrefix:@"http://"] && ![urlString hasPrefix:@"https://"]) {
         urlString = [@"https://" stringByAppendingString:urlString];
     }
-
     [urlField setStringValue:urlString];
-    [self setStatus:[NSString stringWithFormat:@"Connecting to %@...", urlString]];
-    [contentView setString:@"Loading..."];
-    [[contentView window] display];
+    url = [urlString UTF8String];
+    if (!url || strlen(url) >= sizeof(job->url)) {
+        [self setStatus:@"URL too long"];
+        return;
+    }
 
-    const char *url = [urlString UTF8String];
+    /* A newer navigation replaces any load still running. */
+    if (currentLoad) {
+        currentLoad->cancel = 1;
+        currentLoad = NULL;
+    }
+    loadGen++;
 
-    /* Fetch with up to 10 redirects */
-    HttpResponse *resp = http_fetch(url, 10);
+    /* Back/Forward and re-renders of this page come from the compressed
+     * page cache: no network, no TLS, no waiting. */
+    if (!push && (cached = pf_cache_get(url)) != NULL) {
+        [self setLoading:NO];
+        [self showResponse:cached push:NO requested:url note:@"from cache" seconds:0.0];
+        http_response_free(cached);
+        return;
+    }
+
+    job = (PfLoad *)calloc(1, sizeof(PfLoad));
+    if (!job) { [self setStatus:@"Out of memory"]; return; }
+    strcpy(job->url, url);
+    job->gen = loadGen;
+    job->push = push;
+    job->started = now_s();
+    currentLoad = job;
+    [self setLoading:YES];
+    [self setStatus:[NSString stringWithFormat:@"Loading %@...", urlString]];
+    /* The current page stays on screen and readable while this runs. */
+    [NSThread detachNewThreadSelector:@selector(loadThread:) toTarget:self
+                           withObject:[NSValue valueWithPointer:job]];
+}
+
+/* Background thread: fetch (http_fetch serializes with any older load that
+ * is still winding down), then hand the result to the main thread. */
+- (void)loadThread:(NSValue *)v {
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    PfLoad *job = (PfLoad *)[v pointerValue];
+    job->resp = http_fetch_cancellable(job->url, 10, &job->cancel);
+    [self performSelectorOnMainThread:@selector(loadDone:) withObject:v waitUntilDone:NO];
+    [pool release];
+}
+
+- (void)loadDone:(NSValue *)v {
+    PfLoad *job = (PfLoad *)[v pointerValue];
+    if (job->gen == loadGen) {             /* still the page the user wants */
+        currentLoad = NULL;
+        [self setLoading:NO];
+        pf_cache_put(job->url, job->resp);   /* keeps 200s only */
+        [self showResponse:job->resp push:job->push requested:job->url note:nil
+                   seconds:now_s() - job->started];
+    }
+    http_response_free(job->resp);
+    free(job);
+}
+
+- (void)stopAction:(id)sender {
+    if (!currentLoad) return;
+    currentLoad->cancel = 1;     /* loadDone reports "Stopped" */
+    [self setStatus:@"Stopping..."];
+}
+
+- (void)showResponse:(HttpResponse *)resp push:(BOOL)push requested:(const char *)requested
+                note:(NSString *)note seconds:(double)secs {
+    int nlinks = 0;
+    NSString *status;
 
     if (!resp || resp->status_code < 0) {
-        NSString *err = resp ? [NSString stringWithFormat:@"Error: %s",
-                                resp->error] : @"Error: NULL response";
-        [contentView setString:err];
-        [self setStatus:@"Failed"];
-        if (resp) http_response_free(resp);
+        BOOL stopped = resp && strcmp(resp->error, "Stopped") == 0;
+        /* A stopped load leaves the old page in place. */
+        if (!stopped)
+            [contentView setString:resp ? [NSString stringWithFormat:@"Error: %s", resp->error]
+                                        : @"Error: out of memory"];
+        [self setStatus:stopped ? @"Stopped" : @"Failed"];
         return;
     }
 
     /* Update URL bar with final URL (after redirects) */
-    NSString *finalUrl = [NSString stringWithUTF8String:resp->final_url];
-    if (finalUrl) [urlField setStringValue:finalUrl];
-
-    /* Extract title */
-    pf_extract_title(resp->body, resp->body_len, pageTitle, sizeof(pageTitle));
-
-    /* Update window title */
-    if (pageTitle[0]) {
-        NSString *wtitle = [NSString stringWithUTF8String:pageTitle];
-        if (wtitle)
-            [window setTitle:[NSString stringWithFormat:@"%@ - PocketFox", wtitle]];
-    } else {
-        [window setTitle:@"PocketFox"];
+    {
+        NSString *finalUrl = [NSString stringWithUTF8String:resp->final_url];
+        if (finalUrl) [urlField setStringValue:finalUrl];
     }
 
-    /* Display content */
-    int nlinks = 0;
+    /* Title */
+    pf_extract_title(resp->body, resp->body_len, pageTitle, sizeof(pageTitle));
+    {
+        NSString *wtitle = pageTitle[0] ? [NSString stringWithUTF8String:pageTitle] : nil;
+        [window setTitle:wtitle ? [NSString stringWithFormat:@"%@ - PocketFox", wtitle]
+                                : @"PocketFox"];
+    }
+
+    /* Content */
     if (viewSource) {
         NSString *displayText = [NSString stringWithUTF8String:resp->body];
         if (!displayText)
@@ -413,34 +502,36 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
                                              encoding:NSISOLatin1StringEncoding];
         if (!displayText) displayText = @"(Could not decode response)";
         [contentView setString:displayText];
+        [contentView setFont:[NSFont fontWithName:@"Monaco" size:11]];
     } else {
         nlinks = [self showRenderedHTML:resp->body length:resp->body_len
                                 baseURL:resp->final_url];
     }
     [contentView scrollRangeToVisible:NSMakeRange(0, 0)];
 
-    /* Status bar */
-    NSString *status = [NSString stringWithFormat:@"HTTP %d | %s | %lu bytes",
-                        resp->status_code,
-                        resp->content_type[0] ? resp->content_type : "unknown",
-                        (unsigned long)resp->body_len];
+    /* Status bar: what the page cost to get. */
+    status = [NSString stringWithFormat:@"HTTP %d | %@", resp->status_code, kb(resp->body_len)];
+    if (resp->wire_len && resp->wire_len < resp->body_len)
+        status = [status stringByAppendingFormat:@" (%@ compressed)", kb(resp->wire_len)];
+    if (resp->truncated) status = [status stringByAppendingString:@" | TRUNCATED"];
+    if (resp->error[0])
+        status = [status stringByAppendingFormat:@" | %s", resp->error];
     if (resp->redirect_count > 0)
         status = [status stringByAppendingFormat:@" | %d redirect(s)", resp->redirect_count];
-    if (nlinks > 0)
-        status = [status stringByAppendingFormat:@" | %d links", nlinks];
+    if (resp->reused) status = [status stringByAppendingString:@" | same connection"];
+    else if (resp->tls_resumed) status = [status stringByAppendingString:@" | TLS resumed"];
+    if (nlinks > 0) status = [status stringByAppendingFormat:@" | %d links", nlinks];
+    if (note) status = [status stringByAppendingFormat:@" | %@", note];
+    else status = [status stringByAppendingFormat:@" | %.1f s", secs];
     [self setStatus:status];
 
-    /* Push to history */
     if (push) {
         history_push(&history, resp->final_url);
         [self updateNavButtons];
     }
-
-    http_response_free(resp);
+    (void)requested;
 }
 
-/* Render HTML into the content view with clickable links. Returns the number
- * of links made clickable (http/https targets only). */
 /* Font for a styled run. Headings and bold use the system font's bold face;
  * italic is done with NSObliquenessAttributeName by the caller because
  * Lucida Grande, the Tiger/Leopard system font, has no italic face. */
@@ -460,6 +551,8 @@ static NSFont *font_for_style(unsigned style) {
     return nil;
 }
 
+/* Render HTML into the content view with clickable links. Returns the number
+ * of links made clickable (http/https targets only). */
 - (int)showRenderedHTML:(const char *)body length:(size_t)len baseURL:(const char *)base {
     PfPage *page = pf_render_page_opts(body, len, readerMode ? PF_OPT_READER : 0);
     NSString *text;
@@ -576,7 +669,12 @@ static NSFont *font_for_style(unsigned style) {
 }
 
 - (void)goAction:(id)sender {
-    NSString *urlString = [urlField stringValue];
+    NSString *urlString;
+    if (currentLoad && sender == goBtn) {   /* the button reads "Stop" */
+        [self stopAction:sender];
+        return;
+    }
+    urlString = [urlField stringValue];
     if ([urlString length] == 0) return;
     viewSource = 0;
     [self navigateTo:urlString pushHistory:YES];
@@ -638,6 +736,10 @@ static NSFont *font_for_style(unsigned style) {
         [sender setState:readerMode ? NSOnState : NSOffState];
     if (!viewSource && [[urlField stringValue] length] > 0)
         [self navigateTo:[urlField stringValue] pushHistory:NO];
+}
+
+- (void)applicationWillTerminate:(NSNotification *)n {
+    http_close_idle();   /* also saves the TLS session cleanly */
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
@@ -707,6 +809,11 @@ int main(int argc, char *argv[]) {
         initWithTitle:@"Forward" action:@selector(forwardAction:) keyEquivalent:@"]"];
     [fwdItem setTarget:app];
     [navMenu addItem:fwdItem];
+
+    NSMenuItem *stopItem = [[NSMenuItem alloc]
+        initWithTitle:@"Stop" action:@selector(stopAction:) keyEquivalent:@"."];
+    [stopItem setTarget:app];
+    [navMenu addItem:stopItem];
 
     [navMenuItem setSubmenu:navMenu];
 

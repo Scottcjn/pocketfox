@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <time.h>
 #include <unistd.h>
+#include "pocketfox_ssl.h"
 
 #ifdef HAVE_MBEDTLS
 #include "psa/crypto.h"
@@ -32,11 +33,9 @@
  * SSL Context for Tiger
  * ============================================ */
 
-typedef struct PocketFoxSSL {
+struct PocketFoxSSL {
 #ifdef HAVE_MBEDTLS
     mbedtls_ssl_context ssl;
-    mbedtls_ssl_config conf;
-    mbedtls_x509_crt cacert;
     mbedtls_net_context server_fd;
 #endif
     int initialized;
@@ -44,7 +43,12 @@ typedef struct PocketFoxSSL {
     char hostname[256];
     int port;
     int is_connected;
-} PocketFoxSSL;
+    int insecure;                 /* verification mode this context uses */
+    int nonblocking_reads;        /* 1: read returns POCKETFOX_SSL_TIMEOUT each idle second */
+    volatile const int *cancel;   /* if set and nonzero, connect/read give up */
+    int cert_checks;              /* certificate verifications in this handshake */
+    int used_cached_session;
+};
 
 static int g_ssl_initialized = 0;
 
@@ -87,99 +91,240 @@ int pocketfox_ssl_init(void) {
     return 0;
 }
 
+/* ============================================
+ * Shared state, built once per process
+ *
+ * Parsing the ~140-certificate Mozilla bundle and building a TLS
+ * configuration used to happen for every connection. Both are read-only
+ * once built, so one copy serves every connection: on a G4/G5 that is
+ * real CPU time saved per page.
+ *
+ * Not thread-safe: callers must not use PocketFox TLS from two threads at
+ * once (pocketfox_http.c serializes all fetches with one lock).
+ * ============================================ */
+#ifdef HAVE_MBEDTLS
+static mbedtls_x509_crt   g_cacert;
+static int                g_ca_state = 0;      /* 0 not loaded, 1 ok, -1 failed */
+static mbedtls_ssl_config g_conf[2];           /* [0] verifying, [1] insecure */
+static int                g_conf_ready[2] = { 0, 0 };
+
+/* TLS session cache for resumption. A resumed handshake skips the
+ * server's certificate chain and its verification. A session is only
+ * resumed under the server-authentication context it was made in (same
+ * host, port, verification mode and CA roots), as mbedTLS requires;
+ * pocketfox_ssl_load_ca_bundle() empties the cache. */
+#define SESSION_SLOTS 8
+typedef struct {
+    int  used;
+    char host[256];
+    int  port;
+    int  insecure;
+    unsigned long stamp;          /* LRU */
+    mbedtls_ssl_session sess;
+} SessionSlot;
+static SessionSlot   g_sessions[SESSION_SLOTS];
+static unsigned long g_session_clock = 0;
+static unsigned long g_stat_full = 0, g_stat_resumed = 0;
+
+static void ca_load(void) {
+    const char *home = getenv("HOME");
+    if (g_ca_state != 0) return;
+    mbedtls_x509_crt_init(&g_cacert);
+    /* User override first, then the embedded Mozilla bundle. Tiger's
+     * system roots are two decades stale, so we carry our own. */
+    if (home && home[0]) {
+        char ca_path[512];
+        snprintf(ca_path, sizeof(ca_path),
+                 "%s/Library/Application Support/PocketFox/cacert.pem", home);
+        if (mbedtls_x509_crt_parse_file(&g_cacert, ca_path) >= 0) {
+            g_ca_state = 1;
+            printf("[PocketFox] CA roots loaded from %s\n", ca_path);
+            return;
+        }
+        mbedtls_x509_crt_free(&g_cacert);
+        mbedtls_x509_crt_init(&g_cacert);
+    }
+    {
+        /* sizeof() includes the trailing NUL, which PEM parsing requires */
+        int pret = mbedtls_x509_crt_parse(&g_cacert,
+                       (const unsigned char *)pocketfox_cacert_pem,
+                       sizeof(pocketfox_cacert_pem));
+        if (pret > 0)
+            printf("[PocketFox] Warning: %d embedded CA certs skipped\n", pret);
+        g_ca_state = (pret >= 0) ? 1 : -1;
+    }
+    if (g_ca_state < 0)
+        printf("[PocketFox] ERROR: no CA roots available; HTTPS will fail.\n");
+}
+
+/* The shared configuration for a verification mode, or NULL with err set. */
+static mbedtls_ssl_config *conf_get(int insecure, char *err, size_t errsz) {
+    mbedtls_ssl_config *c = &g_conf[insecure ? 1 : 0];
+    int ret;
+    if (g_conf_ready[insecure ? 1 : 0]) return c;
+    ca_load();
+    mbedtls_ssl_config_init(c);
+    ret = mbedtls_ssl_config_defaults(c, MBEDTLS_SSL_IS_CLIENT,
+                                      MBEDTLS_SSL_TRANSPORT_STREAM,
+                                      MBEDTLS_SSL_PRESET_DEFAULT);
+    if (ret != 0) {
+        snprintf(err, errsz, "SSL defaults failed: -0x%04x", -ret);
+        mbedtls_ssl_config_free(c);
+        return NULL;
+    }
+    if (insecure) {
+        mbedtls_ssl_conf_authmode(c, MBEDTLS_SSL_VERIFY_NONE);
+    } else {
+        /* Fail closed: VERIFY_REQUIRED even if the CA load failed. */
+        mbedtls_ssl_conf_ca_chain(c, &g_cacert, NULL);
+        mbedtls_ssl_conf_authmode(c, MBEDTLS_SSL_VERIFY_REQUIRED);
+    }
+    /* Wake up once a second while waiting for the server, so a reader can
+     * notice a cancel request. Readers that did not ask for this see no
+     * difference: pocketfox_ssl_read() waits on for them. */
+    mbedtls_ssl_conf_read_timeout(c, 1000);
+    g_conf_ready[insecure ? 1 : 0] = 1;
+    return c;
+}
+
+static void sessions_clear(void) {
+    int k;
+    for (k = 0; k < SESSION_SLOTS; k++) {
+        if (g_sessions[k].used) mbedtls_ssl_session_free(&g_sessions[k].sess);
+        g_sessions[k].used = 0;
+    }
+}
+
+static SessionSlot *session_find(const char *host, int port, int insecure) {
+    int k;
+    for (k = 0; k < SESSION_SLOTS; k++) {
+        SessionSlot *s = &g_sessions[k];
+        if (s->used && s->port == port && s->insecure == insecure &&
+            strcmp(s->host, host) == 0)
+            return s;
+    }
+    return NULL;
+}
+
+/* Keep the session this connection ended with, replacing the host's old
+ * one; if there is none (no ticket arrived), forget the host's old one
+ * when this connection used it, since TLS 1.3 tickets are meant to be
+ * used once. */
+static void session_save(PocketFoxSSL *ctx) {
+    SessionSlot *s = session_find(ctx->hostname, ctx->port, ctx->insecure);
+    mbedtls_ssl_session fresh;
+    mbedtls_ssl_session_init(&fresh);
+    if (mbedtls_ssl_get_session(&ctx->ssl, &fresh) != 0) {
+        mbedtls_ssl_session_free(&fresh);
+        if (s && ctx->used_cached_session) {
+            mbedtls_ssl_session_free(&s->sess);
+            s->used = 0;
+        }
+        return;
+    }
+    if (!s) {   /* a free slot, else the least recently used */
+        int k;
+        s = &g_sessions[0];
+        for (k = 0; k < SESSION_SLOTS; k++) {
+            if (!g_sessions[k].used) { s = &g_sessions[k]; break; }
+            if (g_sessions[k].stamp < s->stamp) s = &g_sessions[k];
+        }
+    }
+    if (s->used) mbedtls_ssl_session_free(&s->sess);
+    s->sess = fresh;    /* the slot takes ownership */
+    s->used = 1;
+    s->port = ctx->port;
+    s->insecure = ctx->insecure;
+    snprintf(s->host, sizeof(s->host), "%s", ctx->hostname);
+    s->stamp = ++g_session_clock;
+}
+
+static int count_verify(void *p, mbedtls_x509_crt *crt, int depth, uint32_t *flags) {
+    (void)crt; (void)flags;
+    if (depth == 0) ((PocketFoxSSL *)p)->cert_checks++;
+    return 0;   /* only counts; the verification result is mbedTLS's */
+}
+#endif /* HAVE_MBEDTLS */
+
 void pocketfox_ssl_shutdown(void) {
+#ifdef HAVE_MBEDTLS
+    int k;
+    sessions_clear();
+    for (k = 0; k < 2; k++) {
+        if (g_conf_ready[k]) mbedtls_ssl_config_free(&g_conf[k]);
+        g_conf_ready[k] = 0;
+    }
+    if (g_ca_state != 0) mbedtls_x509_crt_free(&g_cacert);
+    g_ca_state = 0;
+#endif
     g_ssl_initialized = 0;
+}
+
+void pocketfox_ssl_stats(unsigned long *full, unsigned long *resumed) {
+#ifdef HAVE_MBEDTLS
+    if (full) *full = g_stat_full;
+    if (resumed) *resumed = g_stat_resumed;
+#else
+    if (full) *full = 0;
+    if (resumed) *resumed = 0;
+#endif
 }
 
 PocketFoxSSL* pocketfox_ssl_new(void) {
     PocketFoxSSL* ctx = (PocketFoxSSL*)calloc(1, sizeof(PocketFoxSSL));
     if (!ctx) return NULL;
-
 #ifdef HAVE_MBEDTLS
-    int ret;
-    mbedtls_ssl_init(&ctx->ssl);
-    mbedtls_ssl_config_init(&ctx->conf);
-    mbedtls_x509_crt_init(&ctx->cacert);
-    mbedtls_net_init(&ctx->server_fd);
-
-    /* Every failure below leaves ctx->initialized == 0, so
-     * pocketfox_ssl_connect() refuses and last_error says why. */
-    if (crypto_start() != 0) {
-        snprintf(ctx->last_error, sizeof(ctx->last_error),
-                 "Crypto init failed: no secure random source");
-        return ctx;
-    }
-
-    ret = mbedtls_ssl_config_defaults(&ctx->conf,
-                                      MBEDTLS_SSL_IS_CLIENT,
-                                      MBEDTLS_SSL_TRANSPORT_STREAM,
-                                      MBEDTLS_SSL_PRESET_DEFAULT);
-    if (ret != 0) {
-        snprintf(ctx->last_error, sizeof(ctx->last_error),
-                 "SSL defaults failed: -0x%04x", -ret);
-        return ctx;
-    }
-
-    /* Load CA roots: user override first, then the embedded Mozilla bundle.
-     * Tiger's system roots are two decades stale, so we carry our own. */
     {
-        int ca_ok = 0;
-        const char *home = getenv("HOME");
-        if (home && home[0]) {
-            char ca_path[512];
-            snprintf(ca_path, sizeof(ca_path),
-                     "%s/Library/Application Support/PocketFox/cacert.pem",
-                     home);
-            if (mbedtls_x509_crt_parse_file(&ctx->cacert, ca_path) >= 0) {
-                ca_ok = 1;
-                printf("[PocketFox] CA roots loaded from %s\n", ca_path);
-            }
-        }
-        if (!ca_ok) {
-            /* sizeof() includes the trailing NUL, which PEM parsing requires */
-            int pret = mbedtls_x509_crt_parse(&ctx->cacert,
-                           (const unsigned char *)pocketfox_cacert_pem,
-                           sizeof(pocketfox_cacert_pem));
-            if (pret > 0) {
-                printf("[PocketFox] Warning: %d embedded CA certs skipped\n",
-                       pret);
-            }
-            if (pret >= 0) ca_ok = 1;
-        }
+        int ret;
+        mbedtls_ssl_config *conf;
+        mbedtls_ssl_init(&ctx->ssl);
+        mbedtls_net_init(&ctx->server_fd);
+        ctx->insecure = g_insecure_mode;
 
-        if (g_insecure_mode) {
-            mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_NONE);
-        } else {
-            /* Fail closed: VERIFY_REQUIRED even if the CA load failed —
-             * an unverifiable connection should not silently succeed. */
-            if (!ca_ok) {
-                printf("[PocketFox] ERROR: no CA roots available — HTTPS "
-                       "will fail. Load a bundle with "
-                       "pocketfox_ssl_load_ca_bundle().\n");
-            }
-            mbedtls_ssl_conf_ca_chain(&ctx->conf, &ctx->cacert, NULL);
-            mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+        /* Every failure below leaves ctx->initialized == 0, so
+         * pocketfox_ssl_connect() refuses and last_error says why. */
+        if (crypto_start() != 0) {
+            snprintf(ctx->last_error, sizeof(ctx->last_error),
+                     "Crypto init failed: no secure random source");
+            return ctx;
         }
-    }
-
-    ret = mbedtls_ssl_setup(&ctx->ssl, &ctx->conf);
-    if (ret != 0) {
-        snprintf(ctx->last_error, sizeof(ctx->last_error),
-                 "SSL setup failed: -0x%04x", -ret);
-        return ctx;
+        conf = conf_get(ctx->insecure, ctx->last_error, sizeof(ctx->last_error));
+        if (!conf) return ctx;
+        ret = mbedtls_ssl_setup(&ctx->ssl, conf);
+        if (ret != 0) {
+            snprintf(ctx->last_error, sizeof(ctx->last_error),
+                     "SSL setup failed: -0x%04x", -ret);
+            return ctx;
+        }
+        mbedtls_ssl_set_verify(&ctx->ssl, count_verify, ctx);
     }
 #endif
-
     ctx->initialized = 1;
     return ctx;
 }
+
+void pocketfox_ssl_set_cancel(PocketFoxSSL *ctx, volatile const int *flag) {
+    if (ctx) ctx->cancel = flag;
+}
+
+void pocketfox_ssl_set_nonblocking_reads(PocketFoxSSL *ctx, int on) {
+    if (ctx) ctx->nonblocking_reads = on ? 1 : 0;
+}
+
+int pocketfox_ssl_resumed(PocketFoxSSL *ctx) {
+    return ctx && ctx->is_connected && ctx->cert_checks == 0 && !ctx->insecure;
+}
+
+#ifdef HAVE_MBEDTLS
+static int cancelled(PocketFoxSSL *ctx) {
+    return ctx->cancel && *ctx->cancel;
+}
+#endif
 
 void pocketfox_ssl_free(PocketFoxSSL* ctx) {
     if (!ctx) return;
 #ifdef HAVE_MBEDTLS
     mbedtls_ssl_free(&ctx->ssl);
-    mbedtls_ssl_config_free(&ctx->conf);
-    mbedtls_x509_crt_free(&ctx->cacert);
     mbedtls_net_free(&ctx->server_fd);
 #endif
     free(ctx);
@@ -200,6 +345,8 @@ int pocketfox_ssl_connect(PocketFoxSSL* ctx, const char* hostname, int port) {
 
 #ifdef HAVE_MBEDTLS
     char port_str[16];
+    int idle = 0;
+    SessionSlot *cached;
     snprintf(port_str, sizeof(port_str), "%d", port);
 
     printf("[PocketFox] Connecting to %s:%d...\n", hostname, port);
@@ -212,8 +359,6 @@ int pocketfox_ssl_connect(PocketFoxSSL* ctx, const char* hostname, int port) {
         return -1;
     }
 
-    printf("[PocketFox] TCP connected, starting TLS handshake...\n");
-
     ret = mbedtls_ssl_set_hostname(&ctx->ssl, hostname);
     if (ret != 0) {
         snprintf(ctx->last_error, sizeof(ctx->last_error),
@@ -222,53 +367,63 @@ int pocketfox_ssl_connect(PocketFoxSSL* ctx, const char* hostname, int port) {
         return -1;
     }
 
-    mbedtls_ssl_set_bio(&ctx->ssl, &ctx->server_fd,
-                        mbedtls_net_send, mbedtls_net_recv, NULL);
-
-    while ((ret = mbedtls_ssl_handshake(&ctx->ssl)) != 0) {
-        if (ret != MBEDTLS_ERR_SSL_WANT_READ &&
-            ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
-            if (ret == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
-                uint32_t flags = mbedtls_ssl_get_verify_result(&ctx->ssl);
-                if (flags & (MBEDTLS_X509_BADCERT_FUTURE |
-                             MBEDTLS_X509_BADCERT_EXPIRED)) {
-                    /* Vintage Macs with dead PRAM batteries reset their
-                     * clocks, which makes every certificate look invalid.
-                     * This is the #1 cause of this error on real hardware. */
-                    snprintf(ctx->last_error, sizeof(ctx->last_error),
-                             "Certificate date check failed for %s. If this "
-                             "happens on EVERY site, your Mac's clock is "
-                             "probably wrong (dead PRAM battery?) — set the "
-                             "date in System Preferences and try again.",
-                             hostname);
-                } else {
-                    char vrfy[160];
-                    vrfy[0] = '\0';
-                    mbedtls_x509_crt_verify_info(vrfy, sizeof(vrfy),
-                                                 "", flags);
-                    /* verify_info terminates lines with \n; trim the tail */
-                    {
-                        size_t vlen = strlen(vrfy);
-                        while (vlen > 0 && vrfy[vlen - 1] == '\n') {
-                            vrfy[--vlen] = '\0';
-                        }
-                    }
-                    snprintf(ctx->last_error, sizeof(ctx->last_error),
-                             "Certificate verification failed for %s: %s",
-                             hostname, vrfy);
-                }
-            } else {
-                snprintf(ctx->last_error, sizeof(ctx->last_error),
-                         "TLS handshake failed: -0x%04x", -ret);
-            }
-            mbedtls_net_free(&ctx->server_fd);
-            return -1;
-        }
+    cached = session_find(hostname, port, ctx->insecure);
+    if (cached && mbedtls_ssl_set_session(&ctx->ssl, &cached->sess) == 0) {
+        ctx->used_cached_session = 1;
+        cached->stamp = ++g_session_clock;
     }
 
-    printf("[PocketFox] TLS connected! Version: %s, Cipher: %s\n",
+    mbedtls_ssl_set_bio(&ctx->ssl, &ctx->server_fd,
+                        mbedtls_net_send, NULL, mbedtls_net_recv_timeout);
+
+    while ((ret = mbedtls_ssl_handshake(&ctx->ssl)) != 0) {
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE)
+            continue;
+        if (ret == MBEDTLS_ERR_SSL_TIMEOUT && !cancelled(ctx) && ++idle < 30)
+            continue;   /* a slow server; one tick per second, 30 s at most */
+        if (ret == MBEDTLS_ERR_SSL_TIMEOUT) {
+            snprintf(ctx->last_error, sizeof(ctx->last_error), "%s",
+                     cancelled(ctx) ? "Stopped" : "TLS handshake timed out");
+        } else if (ret == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
+            uint32_t flags = mbedtls_ssl_get_verify_result(&ctx->ssl);
+            if (flags & (MBEDTLS_X509_BADCERT_FUTURE |
+                         MBEDTLS_X509_BADCERT_EXPIRED)) {
+                /* Vintage Macs with dead PRAM batteries reset their
+                 * clocks, which makes every certificate look invalid.
+                 * This is the #1 cause of this error on real hardware. */
+                snprintf(ctx->last_error, sizeof(ctx->last_error),
+                         "Certificate date check failed for %s. If this "
+                         "happens on EVERY site, your Mac's clock is "
+                         "probably wrong (dead PRAM battery?) — set the "
+                         "date in System Preferences and try again.",
+                         hostname);
+            } else {
+                char vrfy[160];
+                vrfy[0] = '\0';
+                mbedtls_x509_crt_verify_info(vrfy, sizeof(vrfy), "", flags);
+                /* verify_info terminates lines with \n; trim the tail */
+                {
+                    size_t vlen = strlen(vrfy);
+                    while (vlen > 0 && vrfy[vlen - 1] == '\n') vrfy[--vlen] = '\0';
+                }
+                snprintf(ctx->last_error, sizeof(ctx->last_error),
+                         "Certificate verification failed for %s: %s",
+                         hostname, vrfy);
+            }
+        } else {
+            snprintf(ctx->last_error, sizeof(ctx->last_error),
+                     "TLS handshake failed: -0x%04x", -ret);
+        }
+        mbedtls_net_free(&ctx->server_fd);
+        return -1;
+    }
+
+    if (ctx->cert_checks == 0 && !ctx->insecure) g_stat_resumed++;
+    else g_stat_full++;
+    printf("[PocketFox] TLS connected! Version: %s, Cipher: %s%s\n",
            mbedtls_ssl_get_version(&ctx->ssl),
-           mbedtls_ssl_get_ciphersuite(&ctx->ssl));
+           mbedtls_ssl_get_ciphersuite(&ctx->ssl),
+           (ctx->cert_checks == 0 && !ctx->insecure) ? " (resumed session)" : "");
 #endif
 
     ctx->is_connected = 1;
@@ -280,14 +435,21 @@ int pocketfox_ssl_read(PocketFoxSSL* ctx, unsigned char* buf, size_t len) {
 #ifdef HAVE_MBEDTLS
     int ret;
     /* A TLS 1.3 server may send session tickets at any time after the
-     * handshake; mbedTLS reports each one as RECEIVED_NEW_SESSION_TICKET.
-     * PocketFox does not resume sessions, so just keep reading. */
-    do {
+     * handshake; mbedTLS reports each one as RECEIVED_NEW_SESSION_TICKET
+     * and keeps it, and pocketfox_ssl_close() saves the latest. */
+    for (;;) {
         ret = mbedtls_ssl_read(&ctx->ssl, buf, len);
-    } while (ret == MBEDTLS_ERR_SSL_WANT_READ ||
-             ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
-             ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET);
-    return ret;
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
+            ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+            continue;
+        if (ret == MBEDTLS_ERR_SSL_TIMEOUT) {
+            if (cancelled(ctx)) return -1;
+            if (ctx->nonblocking_reads) return POCKETFOX_SSL_TIMEOUT;
+            continue;
+        }
+        if (ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
+        return ret;
+    }
 #else
     return -1;
 #endif
@@ -296,12 +458,16 @@ int pocketfox_ssl_read(PocketFoxSSL* ctx, unsigned char* buf, size_t len) {
 int pocketfox_ssl_write(PocketFoxSSL* ctx, const unsigned char* buf, size_t len) {
     if (!ctx || !ctx->is_connected) return -1;
 #ifdef HAVE_MBEDTLS
-    int ret;
-    do {
-        ret = mbedtls_ssl_write(&ctx->ssl, buf, len);
-    } while (ret == MBEDTLS_ERR_SSL_WANT_READ ||
-             ret == MBEDTLS_ERR_SSL_WANT_WRITE);
-    return ret;
+    /* mbedtls_ssl_write may write only part of buf; loop until done. */
+    size_t done = 0;
+    while (done < len) {
+        int ret = mbedtls_ssl_write(&ctx->ssl, buf + done, len - done);
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE)
+            continue;
+        if (ret <= 0) return ret < 0 ? ret : -1;
+        done += (size_t)ret;
+    }
+    return (int)done;
 #else
     return -1;
 #endif
@@ -311,6 +477,7 @@ void pocketfox_ssl_close(PocketFoxSSL* ctx) {
     if (!ctx) return;
 #ifdef HAVE_MBEDTLS
     if (ctx->is_connected) {
+        session_save(ctx);
         mbedtls_ssl_close_notify(&ctx->ssl);
         mbedtls_net_free(&ctx->server_fd);
     }
@@ -323,23 +490,30 @@ const char* pocketfox_ssl_error(PocketFoxSSL* ctx) {
     return ctx->last_error;
 }
 
+/* Replace the CA roots with the PEM bundle at path. Affects connections
+ * made after the call (the configuration is shared); saved sessions are
+ * dropped, since they were authenticated against the old roots. */
 int pocketfox_ssl_load_ca_bundle(PocketFoxSSL* ctx, const char* path) {
     if (!ctx || !path) return -1;
 #ifdef HAVE_MBEDTLS
     {
-        int ret = mbedtls_x509_crt_parse_file(&ctx->cacert, path);
+        mbedtls_x509_crt fresh;
+        int ret;
+        mbedtls_x509_crt_init(&fresh);
+        ret = mbedtls_x509_crt_parse_file(&fresh, path);
         if (ret < 0) {
+            mbedtls_x509_crt_free(&fresh);
             snprintf(ctx->last_error, sizeof(ctx->last_error),
                      "CA bundle load failed: -0x%04x (%s)", -ret, path);
             return -1;
         }
-        if (ret > 0) {
-            printf("[PocketFox] Warning: %d certs in %s skipped\n", ret, path);
-        }
-        mbedtls_ssl_conf_ca_chain(&ctx->conf, &ctx->cacert, NULL);
-        if (!g_insecure_mode) {
-            mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-        }
+        if (ret > 0) printf("[PocketFox] Warning: %d certs in %s skipped\n", ret, path);
+        ca_load();
+        if (g_ca_state != 0) mbedtls_x509_crt_free(&g_cacert);
+        g_cacert = fresh;
+        g_ca_state = 1;
+        if (g_conf_ready[0]) mbedtls_ssl_conf_ca_chain(&g_conf[0], &g_cacert, NULL);
+        sessions_clear();
         return 0;
     }
 #else
