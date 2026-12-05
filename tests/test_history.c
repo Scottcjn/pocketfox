@@ -286,6 +286,40 @@ int main(void) {
     unlink(file);
     pf_history_clear();
 
+    {
+        /* address-bar completion */
+        char out[PF_HISTORY_URL_MAX];
+        char small[8];
+        pf_history_clear();
+        pf_history_visit("https://www.example.org/a/b", "Ex", NOW);
+        pf_history_visit("https://en.wikipedia.org/wiki/PowerPC", "PPC", NOW + 1);
+        pf_history_visit("http://info.cern.ch/hypertext/", "CERN", NOW + 2);
+        CHECK(pf_history_complete("en.w", out, sizeof(out)) == 1 &&
+              strcmp(out, "en.wikipedia.org") == 0, "completes to the host first");
+        CHECK(pf_history_complete("En.W", out, sizeof(out)) == 1 &&
+              strcmp(out, "En.Wikipedia.org") == 0, "ignores case, keeps what was typed");
+        CHECK(pf_history_complete("en.wikipedia.org/w", out, sizeof(out)) == 1 &&
+              strcmp(out, "en.wikipedia.org/wiki/PowerPC") == 0, "with a '/' completes the whole URL");
+        CHECK(pf_history_complete("en.wikipedia.org", out, sizeof(out)) == 0 && out[0] == '\0',
+              "nothing added: no completion");
+        CHECK(pf_history_complete("exa", out, sizeof(out)) == 1 &&
+              strcmp(out, "example.org") == 0, "skips www.");
+        CHECK(pf_history_complete("www.ex", out, sizeof(out)) == 1 &&
+              strcmp(out, "www.example.org") == 0, "www. typed matches too");
+        CHECK(pf_history_complete("http://in", out, sizeof(out)) == 1 &&
+              strcmp(out, "http://info.cern.ch/hypertext/") == 0, "scheme typed: whole URL");
+        CHECK(pf_history_complete("e", out, sizeof(out)) == 0, "one character: no completion");
+        CHECK(pf_history_complete("en wiki", out, sizeof(out)) == 0, "a space means a search");
+        CHECK(pf_history_complete("zz", out, sizeof(out)) == 0, "no match");
+        CHECK(pf_history_complete(NULL, out, sizeof(out)) == 0, "NULL typed");
+        CHECK(pf_history_complete("en.w", small, sizeof(small)) == 0 && small[0] == '\0',
+              "too long for out: no completion, no overflow");
+        pf_history_visit("https://en.m.wikipedia.org/", "mobile", NOW + 3);
+        CHECK(pf_history_complete("en.", out, sizeof(out)) == 1 &&
+              strcmp(out, "en.m.wikipedia.org") == 0, "most recent match wins");
+        pf_history_clear();
+    }
+
     printf("\n%s\n", fails == 0 ? "ALL PASS" : "FAILED");
     return fails ? 1 : 0;
 }

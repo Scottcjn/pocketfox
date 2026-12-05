@@ -144,6 +144,54 @@ size_t pf_history_search(const char *needle, size_t *out_idx, size_t max) {
     return n;
 }
 
+static int prefix_ci(const char *s, const char *prefix, size_t n) {
+    size_t k;
+    for (k = 0; k < n; k++) {
+        char a = s[k], b = prefix[k];
+        if (!a) return 0;
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+int pf_history_complete(const char *typed, char *out, size_t outsz) {
+    size_t tl, k, f;
+    int has_slash;
+    if (!out || outsz == 0) return 0;
+    out[0] = '\0';
+    if (!typed) return 0;
+    tl = strlen(typed);
+    if (tl < 2) return 0;
+    for (k = 0; k < tl; k++)
+        if ((unsigned char)typed[k] <= ' ') return 0;   /* a search, or junk */
+    has_slash = strchr(typed, '/') != NULL;
+    for (k = 0; k < g_n; k++) {
+        const char *forms[3];
+        forms[0] = g_e[k].url;
+        forms[1] = has_prefix(g_e[k].url, "https://") ? g_e[k].url + 8
+                 : has_prefix(g_e[k].url, "http://") ? g_e[k].url + 7 : NULL;
+        forms[2] = forms[1] && has_prefix(forms[1], "www.") ? forms[1] + 4 : NULL;
+        for (f = 0; f < 3; f++) {
+            const char *u = forms[f];
+            size_t end;
+            if (!u || !prefix_ci(u, typed, tl)) continue;
+            end = strlen(u);
+            if (!has_slash && f > 0) {            /* stop at the end of the host */
+                const char *slash = strchr(u, '/');
+                if (slash) end = (size_t)(slash - u);
+            }
+            if (end <= tl || end >= outsz) continue;
+            memcpy(out, typed, tl);               /* keep what was typed, as typed */
+            memcpy(out + tl, u + tl, end - tl);
+            out[end] = '\0';
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int pf_history_save(const char *path) {
     char tmp[1024];
     FILE *f;

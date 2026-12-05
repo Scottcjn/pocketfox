@@ -44,6 +44,16 @@ void pf_history_clear(void);
  * matching indexes, most recent first, to out_idx and returns how many. */
 size_t pf_history_search(const char *needle, size_t *out_idx, size_t max);
 
+/* Address-bar completion: the most recent history URL that starts with
+ * typed (ignoring case, and ignoring a leading "http://", "https://" or
+ * "www." on the URL). out gets typed followed by the rest of that URL, so
+ * the caller can select what was added. If typed has no '/', the
+ * completion stops at the end of the host ("en.w" -> "en.wikipedia.org"),
+ * the way browsers complete a site before its pages. Nothing is completed
+ * for fewer than 2 characters, for text with a space (a search), or when
+ * the URL would add nothing. Returns 1 completed, 0 not (out = ""). */
+int pf_history_complete(const char *typed, char *out, size_t outsz);
+
 /* Save to / load from a text file (created mode 0600): a comment line, then
  * "time<TAB>count<TAB>url<TAB>title" per line, most recent first.
  * Save returns the number of entries written, -1 on error (nothing is left

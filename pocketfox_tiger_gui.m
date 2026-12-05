@@ -267,7 +267,8 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     NSTextField  *locLabel;     /* "Location:" */
     PfThrobber   *throbber;
     NSScrollView *scrollView;   /* owned by the window's view tree */
-    BOOL          skipCache;    /* Reload: fetch again even for Back/Forward-style loads */
+    BOOL          skipCache;
+    unsigned      typedLen;     /* URL bar: length last typed, to tell typing from deleting */    /* Reload: fetch again even for Back/Forward-style loads */
     History       history;
     char          pageTitle[256];
     int           viewSource;
@@ -443,6 +444,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     [urlField setAction:@selector(goAction:)];
     [urlField setFont:[NSFont systemFontOfSize:13]];
     [urlField setAutoresizingMask:NSViewWidthSizable];
+    [urlField setDelegate:self];   /* controlTextDidChange: completes from History */
     [content addSubview:urlField];
 
     /* Go button */
@@ -1403,6 +1405,41 @@ static NSFont *font_for_style(unsigned style) {
     skipCache = YES;
     [self navigateTo:[NSString stringWithUTF8String:pageURL] pushHistory:NO];
     skipCache = NO;
+}
+
+/* ---- URL bar completion from History ---- */
+
+- (void)controlTextDidBeginEditing:(NSNotification *)n {
+    typedLen = 0;
+}
+
+/* While typing in the URL bar, fill in the rest of a matching History URL
+ * and select the added part: typing on replaces it, Return accepts it.
+ * Deleting (Backspace removes the selection first) completes nothing. */
+- (void)controlTextDidChange:(NSNotification *)n {
+    NSText *ed;
+    NSString *typed, *done;
+    NSRange sel;
+    const char *t;
+    char out[2048];
+    unsigned len;
+    if ([n object] != urlField) return;
+    ed = [[n userInfo] objectForKey:@"NSFieldEditor"];
+    if (!ed) return;
+    typed = [ed string];
+    len = (unsigned)[typed length];
+    sel = [ed selectedRange];
+    if (len <= typedLen || sel.location != len || sel.length != 0) {
+        typedLen = len;   /* deleting, or editing in the middle */
+        return;
+    }
+    typedLen = len;
+    t = [typed UTF8String];
+    if (!t || !pf_history_complete(t, out, sizeof(out))) return;
+    done = [NSString stringWithUTF8String:out];
+    if (!done || [done length] <= len) return;
+    [ed setString:done];
+    [ed setSelectedRange:NSMakeRange(len, [done length] - len)];
 }
 
 /* The logo opens the Elyan Labs site in this window. */
