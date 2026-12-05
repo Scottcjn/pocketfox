@@ -1,166 +1,259 @@
 # PocketFox
 
 [![BCOS Certified](https://img.shields.io/badge/BCOS-Certified-brightgreen?style=flat&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAxTDMgNXY2YzAgNS41NSAzLjg0IDEwLjc0IDkgMTIgNS4xNi0xLjI2IDktNi40NSA5LTEyVjVsLTktNHptLTIgMTZsLTQtNCA1LjQxLTUuNDEgMS40MSAxLjQxTDEwIDE0bDYtNiAxLjQxIDEuNDFMMTAgMTd6Ii8+PC9zdmc+)](BCOS.md)
-**Native Cocoa browser for Mac OS X Tiger/Leopard with built-in TLS 1.2**
 
-PocketFox is a lightweight web browser that brings modern HTTPS to PowerPC Macs. Instead of relying on Tiger's broken OpenSSL, it embeds mbedTLS 2.28 LTS directly.
+A small native Cocoa web browser for PowerPC Macs running Mac OS X 10.4 Tiger
+or 10.5 Leopard. It speaks current HTTPS (TLS 1.2 and 1.3) through its own
+embedded mbedTLS, because the TLS in those systems cannot talk to most of
+today's web.
 
-## Features
+PocketFox has no JavaScript engine. That is on purpose. It renders a page as
+styled text with clickable links, and it uses little memory and CPU.
 
-- Native Cocoa UI (Objective-C)
-- TLS 1.2 with ChaCha20-Poly1305 (embedded mbedTLS 2.28 — bypasses Tiger's broken OpenSSL)
-- Real certificate verification via embedded Mozilla CA bundle (see [Certificate Verification](#certificate-verification))
-- HTTP and HTTPS support
-- **Text-mode HTML rendering** — strips script/style, converts block elements to
-  readable layout, decodes named **and** numeric (`&#233;`, `&#x2764;`) entities
-  to UTF-8, and surfaces links inline (`text <url>`) so they're never invisible
-- History, bookmarks, title extraction
-- Works on Tiger (10.4) and Leopard (10.5)
-- PowerPC G4/G5 optimized
+## Status
 
-## Rendering
-
-PocketFox renders pages as clean, readable **text** (lynx-style), not full
-graphical layout — the right trade for a lightweight browser on a G4. The
-renderer is a standalone, unit-tested C module (`pocketfox_render.c`); run its
-tests on any host:
-
-```bash
-cc -I. -o /tmp/test_render tests/test_render.c pocketfox_render.c && /tmp/test_render
-```
+- Tested on: Power Mac G5, Mac OS X 10.5.9. All numbers below were measured there.
+- Not yet tested on 10.4 Tiger or on a G4. The code is built against the
+  10.4u SDK to target Tiger, but that is untested. Reports are welcome.
 
 ## Screenshots
 
-Coming soon!
+All screenshots are from a Power Mac G5 running Mac OS X 10.5.9.
+
+Wikipedia, rendered as styled text with clickable links:
+
+![Wikipedia article on a Power Mac G5](docs/screens/wikipedia-g5-after.png)
+
+Tap-to-load images. The "[image]" control loads the picture on request:
+
+![Tapping an image control](docs/screens/image-tap-g5.png)
+
+A page search form. The "[Search ...]" control opens a small panel:
+
+![Wikipedia search form](docs/screens/wikipedia-form-search-g5.png)
+
+Typing words in the URL bar searches DuckDuckGo:
+
+![Search from the URL bar](docs/screens/urlbar-search-g5.png)
+
+CNN through its text-only edition (lite.cnn.com):
+
+![CNN text edition](docs/screens/cnn-lite-g5.png)
+
+Find (Cmd-F) and text size:
+
+![Find and text size](docs/screens/find-and-zoom-g5.png)
+
+## Features
+
+### Security
+
+- TLS 1.2 and 1.3 with mbedTLS 4.1.2 LTS, built by `build_mbedtls_tiger.sh`
+  with the system gcc (no CMake).
+- Certificates are verified by default against an embedded Mozilla CA bundle.
+  Bad certificates are refused: expired, wrong host, self-signed, and
+  untrusted root (tested with badssl.com). See
+  [Certificate Verification](#certificate-verification).
+- No JavaScript.
+- Cookies follow RFC 6265 rules. They are saved at quit with mode 0600.
+  View > Clear Cookies removes them.
+- Images are fetched without cookies.
+
+### Pages
+
+- Pages are rendered as styled text with clickable links (RFC 3986 link
+  resolution). Scripts and styles are stripped, and named and numeric HTML
+  entities are decoded.
+- Reader Mode (Cmd-R) shows only the article.
+- Tap-to-load images: pages show "[image]" controls, and an image loads when
+  you click it. Images are decoded straight to window size, at most 640 px
+  wide. One 500x743, 104 KB photo raised memory by about 1.3 MB.
+- GET search forms: a "[Search ...]" control opens a small panel.
+- Typing words (not a URL) in the URL bar searches DuckDuckGo's no-JavaScript
+  page. Search click-tracking redirects are skipped.
+- Text-only news editions: CNN opens lite.cnn.com (37 KB on the wire, against
+  a 7.3 MB front page). NPR stories open text.npr.org. The View menu item
+  "Prefer Text-Only News Sites" toggles this. It is on by default.
+
+### Speed and memory
+
+- gzip and deflate. Wikipedia's Power Mac G5 article is 262 KB, and 46 KB on
+  the wire.
+- Keep-alive and TLS session resumption. CPU time per HTTPS page on the G5:
+
+  | Connection | CPU per page |
+  |------------|--------------|
+  | New connection | about 0.06 to 0.13 s |
+  | Resumed TLS session | about 0.016 to 0.032 s |
+  | Kept-alive connection | about 0.001 to 0.009 s |
+
+- A compressed back/forward page cache. Back shows "from cache" and makes no
+  network request.
+- Pages load in the background. Stop (Cmd-.) cancels a load.
+- About 9 to 11 MB resident while browsing Wikipedia and CNN in the GUI.
+
+### Interface
+
+| Keys | Action |
+|------|--------|
+| Cmd-N | New window |
+| Cmd-click a link | Open it in a new window |
+| Cmd-W | Close window |
+| Cmd-L | Open Location |
+| Cmd-[ / Cmd-] | Back / Forward |
+| Cmd-. | Stop |
+| Cmd-R | Reader Mode |
+| Cmd-U | View Source |
+| Cmd-F, Cmd-G, Shift-Cmd-G | Find, Find Next, Find Previous |
+| Cmd-= / Cmd-- / Cmd-0 | Bigger / Smaller / Actual size text (remembered) |
+| Cmd-D | Bookmark this page |
+| History menu | The 25 most recent pages (kept between runs, 90 days) |
+
+The Edit menu has Undo, Cut, Copy, Paste and Select All. Bookmarks are stored
+in `~/.pocketfox_bookmarks`. Cookies are stored in
+`~/Library/Application Support/PocketFox/cookies.txt`.
 
 ## Building
 
-### Prerequisites
+Build on the Mac. Requirements:
 
-1. **Xcode 2.5** (Tiger) or **Xcode 3.1** (Leopard)
-2. **mbedTLS 2.28** compiled for PowerPC
+- Mac OS X 10.4 or 10.5 with Xcode (gcc 4.0 on Tiger, gcc 4.2 on Leopard).
+  For a Tiger-compatible build, install the 10.4u SDK
+  (`/Developer/SDKs/MacOSX10.4u.sdk`).
+- `mbedtls-4.1.2.tar.bz2`. Tiger and Leopard cannot fetch modern HTTPS, so
+  download it on another computer:
+  https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-4.1.2/mbedtls-4.1.2.tar.bz2
+  and copy it to the Mac.
 
-### Build mbedTLS First
+### 1. Build mbedTLS
 
-```bash
-# Download mbedTLS 2.28 LTS
-# (use wget_tiger if you have it, or curl from another machine)
-tar xzf mbedtls-2.28.8.tar.gz
-cd mbedtls-2.28.8/library
-
-# Compile for PowerPC
-gcc -arch ppc -std=c99 -O2 -mcpu=7450 -I../include \
-    -DMBEDTLS_NO_PLATFORM_ENTROPY -c *.c
-
-# Create libraries
-ar rcs libmbedcrypto.a aes.o arc4.o aria.o asn1parse.o asn1write.o \
-    base64.o bignum.o camellia.o ccm.o chacha20.o chachapoly.o \
-    cipher.o cipher_wrap.o ctr_drbg.o des.o dhm.o ecdh.o ecdsa.o \
-    ecjpake.o ecp.o ecp_curves.o entropy.o entropy_poll.o error.o \
-    gcm.o havege.o hkdf.o hmac_drbg.o md.o md5.o memory_buffer_alloc.o \
-    nist_kw.o oid.o padlock.o pem.o pk.o pk_wrap.o pkcs12.o pkcs5.o \
-    pkparse.o pkwrite.o platform.o platform_util.o poly1305.o \
-    ripemd160.o rsa.o rsa_internal.o sha1.o sha256.o sha512.o \
-    threading.o timing.o version.o version_features.o xtea.o
-
-ar rcs libmbedx509.a certs.o pkcs11.o x509.o x509_create.o x509_crl.o \
-    x509_crt.o x509_csr.o x509write_crt.o x509write_csr.o
-
-ar rcs libmbedtls.a debug.o net_sockets.o ssl_cache.o ssl_ciphersuites.o \
-    ssl_cli.o ssl_cookie.o ssl_msg.o ssl_srv.o ssl_ticket.o ssl_tls.o
+```sh
+./build_mbedtls_tiger.sh [path/to/mbedtls-4.1.2.tar.bz2]
 ```
 
-### Build PocketFox
+The script:
 
-```bash
-# Build SSL library first
-gcc -arch ppc -std=c99 -O2 -mcpu=7450 -DHAVE_MBEDTLS \
-    -I./mbedtls-2.28.8/include -c pocketfox_ssl_tiger.c -o pocketfox_ssl.o
+- Looks for the tarball in the repo directory unless you pass a path.
+- Checks its SHA-256 (needs `shasum`, a SHA-256-capable `openssl`, or Python).
+  If the Mac has none of these, check the file on another computer and rerun
+  with `SKIP_SHA_CHECK=1`.
+- Unpacks it and compiles the library directly with `/usr/bin/gcc`, `-arch ppc`
+  and `-mcpu=7450`. There is no CMake and no Python build step. Expect about 5
+  minutes on a G5, longer on a G4.
+- Uses the 10.4u SDK (`-mmacosx-version-min=10.4`) if it is installed.
+- Uses `mbedtls_tiger_compat.c` for two functions Tiger lacks.
+- Refuses to install the library if the build had implicit function
+  declarations.
+- Installs headers and `libmbedtls.a`, `libmbedx509.a`, `libtfpsacrypto.a`
+  into `./pocketfox-build/mbedtls-install`, and runs the mbedTLS self-test.
 
-# Build PocketFox app
-gcc -arch ppc -O2 -mcpu=7450 -DHAVE_MBEDTLS -framework Cocoa \
-    -I./mbedtls-2.28.8/include -o PocketFox \
-    pocketfox_tiger_gui.m pocketfox_ssl.o \
-    -L./mbedtls-2.28.8/library -lmbedtls -lmbedx509 -lmbedcrypto
+Environment variables: `PREFIX`, `SDK_FLAGS`, `CPU_FLAGS` (use `-mcpu=750` for
+a G3), `RUN_TESTS` (0 skips the self-test), `CC`, `SKIP_SHA_CHECK`.
 
-# Create app bundle
-mkdir -p PocketFox.app/Contents/MacOS
-cp PocketFox PocketFox.app/Contents/MacOS/
+### 2. Build the browser
+
+```sh
+./build_browser.sh [path/to/mbedtls-install]
 ```
 
-Or use the build script:
-```bash
-./build_pocketfox.sh mbedtls   # Build mbedTLS
-./build_pocketfox.sh firefox   # Build PocketFox browser
-./build_pocketfox.sh package   # Create .app bundle
+With no argument it uses `./pocketfox-build/mbedtls-install`. It stops with a
+message if it finds an mbedTLS 2.x or 3.x install, or no install at all. It
+compiles `pocketfox_ssl_tiger.c`, `pocketfox_http.c`, `pocketfox_cookies.c`,
+`pocketfox_cache.c`, `pocketfox_render.c` and `pocketfox_tiger_gui.m`, then
+links them with mbedTLS, zlib, pthreads and the Cocoa and ApplicationServices
+frameworks into one binary, `./PocketFox`. It does not create an `.app` bundle,
+and it does not pass the 10.4u SDK flags to the compiler.
+
+```sh
+./PocketFox                      # start
+./PocketFox https://example.com  # start on a page
 ```
+
+## Tests
+
+The tests run on Linux or macOS with any modern `cc`. They do not need mbedTLS.
+Run them from the `tests/` directory, except `run_http_tests.sh`, which works
+from anywhere.
+
+```sh
+cd tests
+# HTML renderer
+cc -I.. -o /tmp/test_render test_render.c ../pocketfox_render.c && /tmp/test_render
+# Cookie jar
+cc -std=c99 -I.. -o /tmp/test_cookies test_cookies.c ../pocketfox_cookies.c -lpthread && /tmp/test_cookies
+# Page cache (needs zlib)
+cc -std=c99 -I.. -o /tmp/test_cache test_cache.c ../pocketfox_cache.c ../pocketfox_http.c \
+   ../pocketfox_cookies.c ../pocketfox_ssl_tiger.c -lz -lpthread && /tmp/test_cache
+# HTTP client against a local test server (needs python3, zlib, ASan/UBSan)
+cd .. && tests/run_http_tests.sh [port]
+```
+
+`tests/fetch_bench.c` is a timing tool, not a test. Its header describes how
+to build it on the Mac.
 
 ## Components
 
 | File | Description |
 |------|-------------|
-| `pocketfox_tiger_gui.m` | Main Cocoa browser UI |
-| `pocketfox_ssl_tiger.c` | mbedTLS integration layer |
-| `pocketfox_ssl.h` | SSL header file |
-| `pocketfox_browser.m` | Alternative browser implementation |
-| `wget_tiger.c` | Standalone wget with TLS 1.2 |
-| `build_pocketfox.sh` | Build automation script |
+| `pocketfox_tiger_gui.m` | Cocoa browser UI (the main program) |
+| `pocketfox_http.c/.h` | HTTP/HTTPS client: redirects, keep-alive, gzip/deflate, cookies |
+| `pocketfox_cookies.c/.h` | Cookie jar |
+| `pocketfox_cache.c/.h` | Compressed back/forward page cache |
+| `pocketfox_render.c/.h` | HTML to styled text |
+| `pocketfox_ssl_tiger.c`, `pocketfox_ssl.h` | mbedTLS 4.1 wrapper: certificate checks, session resumption |
+| `pocketfox_cacert.h` | Embedded Mozilla CA bundle |
+| `mbedtls_tiger_compat.c` | Two functions mbedTLS needs that Tiger lacks |
+| `build_mbedtls_tiger.sh`, `build_browser.sh` | The build scripts |
+| `wget_tiger.c` | Standalone wget with HTTPS |
+| `pocketfox_browser.m` | Older, minimal browser. Not built by `build_browser.sh`. Its header comment still shows old mbedTLS 2.28 build flags. |
+| `build_pocketfox.sh` | Older script from the Firefox-port idea. Not needed to build the browser. |
 
 ## wget for Tiger
 
-Also included is a standalone wget implementation with HTTPS:
+`wget_tiger.c` is a small wget that uses the same TLS code.
 
-```bash
-# Build
-gcc -arch ppc -std=c99 -O2 -DHAVE_MBEDTLS \
-    -I./mbedtls-2.28.8/include -o wget \
-    wget_tiger.c pocketfox_ssl_tiger.c \
-    -L./mbedtls-2.28.8/library -lmbedtls -lmbedx509 -lmbedcrypto
+```sh
+MB=./pocketfox-build/mbedtls-install
+gcc -arch ppc -std=c99 -O2 -mcpu=7450 -DHAVE_MBEDTLS -I$MB/include -o wget \
+    wget_tiger.c pocketfox_ssl_tiger.c -L$MB/lib -lmbedtls -lmbedx509 -ltfpsacrypto
 
-# Usage
 ./wget https://example.com/file.tar.gz
 ./wget -O output.txt https://site.com/page
+./wget -q URL          # quiet
+./wget -k URL          # skip certificate verification (dangerous)
 ```
 
-**Features:**
-- TLS 1.2 with modern ciphers
-- Certificate verification against the embedded Mozilla CA bundle (`-k` to skip)
-- HTTP 301/302 redirect following
-- Chunked transfer encoding support
-- Progress bar with percentage
-- Downloads from GitHub!
+It follows redirects, handles chunked transfer encoding, and shows a progress
+bar. It verifies certificates by default. This build command is not tested.
 
 ## Certificate Verification
 
-PocketFox **verifies server certificates by default** against an embedded
-copy of Mozilla's CA root bundle (121 roots, via
-[curl.se/ca](https://curl.se/docs/caextract.html)), so HTTPS on Tiger means
-the same thing it does on a modern machine. Tiger's own root store is two
-decades stale — PocketFox doesn't use it.
+PocketFox verifies server certificates by default against an embedded copy of
+Mozilla's CA root bundle (via [curl.se/ca](https://curl.se/docs/caextract.html)).
+Tiger's own root store is out of date, so PocketFox does not use it.
 
-- **Embedded bundle**: `pocketfox_cacert.h`, regenerated weekly by CI from
-  curl.se (SHA-256 verified). Run `sh tools/update_cacert.sh` to refresh
-  manually.
-- **User override**: drop a newer `cacert.pem` into
-  `~/Library/Application Support/PocketFox/` and it's used instead of the
+- **Embedded bundle**: `pocketfox_cacert.h`. Refresh it with
+  `sh tools/update_cacert.sh`.
+- **User override**: put a newer `cacert.pem` in
+  `~/Library/Application Support/PocketFox/` and it is used instead of the
   embedded copy.
 - **Escape hatch**: `wget -k` / `--insecure`, or
-  `pocketfox_ssl_set_insecure(1)` in code — verification off, like
-  `curl -k`. Off by default, loudly warned.
+  `pocketfox_ssl_set_insecure(1)` in code. Verification is then off, like
+  `curl -k`. It is off by default.
 
-**Wrong clock = failed verification.** Vintage Macs with dead PRAM
-batteries reset their date, which makes every certificate look not-yet-valid.
-If every site fails with a certificate date error, set the clock in
-System Preferences first.
+If every site fails with a certificate date error, the Mac's clock is wrong.
+Old Macs with a dead PRAM battery reset their date, which makes every
+certificate look not yet valid. Set the clock in System Preferences.
 
 ## Why PocketFox?
 
-Tiger's built-in OpenSSL (0.9.7) and Safari can't connect to modern HTTPS sites. Rather than trying to patch the system, PocketFox embeds modern TLS directly.
+Tiger's OpenSSL (0.9.7) and Safari cannot connect to most modern HTTPS sites.
+PocketFox does not patch the system. It carries its own TLS.
 
 ## Target Platforms
 
-- **Mac OS X Tiger (10.4)** - PowerPC G4/G5
-- **Mac OS X Leopard (10.5)** - PowerPC G4/G5 and Intel
+- Mac OS X 10.4 Tiger, PowerPC (untested, see Status)
+- Mac OS X 10.5 Leopard, PowerPC (tested on a G5, 10.5.9)
 
 ## Related Projects
 

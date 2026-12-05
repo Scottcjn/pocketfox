@@ -402,6 +402,9 @@ typedef struct {
     size_t   cell_start;               /* output offset where the current cell began */
     Forms   *forms;                    /* NULL in plain mode */
     int      cur_form;                 /* index of the open GET form, -1 none */
+    const char *html;                  /* the source, for looking ahead past </a> */
+    size_t   html_len;
+    size_t   after;                    /* just past the </a> being closed; 0 = unknown */
 } R;
 
 static int visible(const R *r) {
@@ -457,6 +460,62 @@ static size_t text_end(const R *r, size_t start) {
 
 static int image_url(const char *a, const char *ae, char *url, size_t urlsz);
 
+/* Is the next thing in the source (past r->after) an <a> with this href,
+ * with no text in between? */
+static int next_link_is(const R *r, const char *href) {
+    size_t i = r->after, stop;
+    if (i == 0 || !r->html) return 0;
+    stop = (r->html_len - i > 4096) ? i + 4096 : r->html_len;
+    while (i < stop) {
+        char c = r->html[i];
+        if (is_ws(c)) { i++; continue; }
+        if (c != '<') return 0;                    /* text (or an entity) */
+        if (at(r->html, i, r->html_len, "<!--")) {
+            while (i + 3 <= stop && !(r->html[i] == '-' && r->html[i + 1] == '-' &&
+                                      r->html[i + 2] == '>')) i++;
+            i += 3;
+            continue;
+        }
+        if (i + 2 < r->html_len && (r->html[i + 1] == 'a' || r->html[i + 1] == 'A') &&
+            (is_ws(r->html[i + 2]) || r->html[i + 2] == '>')) {
+            size_t e = tag_end(r->html, i, r->html_len);
+            char v[2048];
+            const char *ae = r->html + (e < r->html_len ? e : r->html_len);
+            return get_attr(r->html + i + 2, ae, "href", v, sizeof(v)) && !strcmp(v, href);
+        }
+        i = tag_end(r->html, i, r->html_len) + 1;  /* some other tag: look past it */
+    }
+    return 0;
+}
+
+/* An image-only link repeating the href of the link just before or just
+ * after it (BBC: photo link beside the headline link) is not worth a line. */
+static int duplicates_neighbour(const R *r, const char *href) {
+    const Links *L = r->links;
+    if (L->n > 0 && !strcmp(L->v[L->n - 1].href, href)) {
+        size_t k;
+        for (k = L->v[L->n - 1].end; k < r->o.j; k++)
+            if (!is_ws(r->o.buf[k])) break;
+        if (k >= r->o.j) return 1;
+    }
+    return next_link_is(r, href);
+}
+
+/* MediaWiki file pages: the link wraps a decoration or a picture we cannot
+ * offer, and the page it leads to is of no use here. */
+static int is_file_page(const char *href) {
+    return strstr(href, "/wiki/File:") || strstr(href, "/wiki/Image:");
+}
+
+/* Alt text that says nothing ("icon", "image"...) is as good as none. */
+static int alt_generic(const char *alt) {
+    static const char *const G[] = { "icon", "image", "logo", "photo", "picture",
+                                     "img", "spacer", NULL };
+    size_t i;
+    for (i = 0; G[i]; i++) if (strcasecmp(alt, G[i]) == 0) return 1;
+    return 0;
+}
+
 static void elem_close(R *r, Elem *e) {
     if (e->f & E_LINK) {
         if (visible(r)) {
@@ -466,7 +525,9 @@ static void elem_close(R *r, Elem *e) {
                  * image-less link is a CSS icon and is left out. */
                 if (e->start == NOSTART) {
                     if (e->label && e->label[0]) {
-                        text_str(r, e->label);
+                        /* a photo link beside its headline link says it twice */
+                        if (!(e->had_img && duplicates_neighbour(r, e->href)))
+                            text_str(r, e->label);
                     } else if (e->img) {
                         /* An unnamed picture that links to its own page
                          * (Wikipedia's File: pages, galleries): offering
@@ -476,7 +537,8 @@ static void elem_close(R *r, Elem *e) {
                         e->img = NULL;
                         text_str(r, "[image]");
                     } else if (e->had_img) {
-                        text_str(r, "[link]");
+                        if (!is_file_page(e->href) && !duplicates_neighbour(r, e->href))
+                            text_str(r, "[link]");
                     }
                 }
                 if (e->start != NOSTART && text_end(r, e->start) > e->start)
@@ -638,15 +700,15 @@ static void open_tag(R *r, const char *name, const char *a, const char *ae, int 
             if (d >= 0) {
                 Elem *l = &r->st[d];
                 char url[2048];
-                l->had_img = 1;
                 long w = get_attr(a, ae, "width", v, sizeof(v)) ? strtol(v, NULL, 10) : 0;
                 long h = get_attr(a, ae, "height", v, sizeof(v)) ? strtol(v, NULL, 10) : 0;
+                l->had_img = 1;
                 if (!l->img && r->links && !(w > 0 && w < 48) && !(h > 0 && h < 48) &&
                     image_url(a, ae, url, sizeof(url))) {
                     l->img = (char *)malloc(strlen(PF_HREF_IMAGE) + strlen(url) + 1);
                     if (l->img) sprintf(l->img, "%s%s", PF_HREF_IMAGE, url);
                 }
-                if (!l->label && get_attr(a, ae, "alt", v, sizeof(v)) && v[0]) {
+                if (!l->label && get_attr(a, ae, "alt", v, sizeof(v)) && v[0] && !alt_generic(v)) {
                     l->label = (char *)malloc(strlen(v) + 1);
                     if (l->label) strcpy(l->label, v);
                 }
@@ -658,7 +720,7 @@ static void open_tag(R *r, const char *name, const char *a, const char *ae, int 
             if ((w > 0 && w < 48) || (h > 0 && h < 48)) return;   /* icons, pixels */
             if (!image_url(a, ae, url, sizeof(url))) return;
             snprintf(href, sizeof(href), "%s%s", PF_HREF_IMAGE, url);
-            if (get_attr(a, ae, "alt", v, sizeof(v)) && v[0]) {
+            if (get_attr(a, ae, "alt", v, sizeof(v)) && v[0] && !alt_generic(v)) {
                 utf8_shorten(v, 67);
                 snprintf(label, sizeof(label), "[image: %.80s]", v);
             } else {
@@ -847,6 +909,8 @@ static char *render(const char *html, size_t html_len, Links *links, Spans *span
     r->links = links;
     r->forms = forms;
     r->cur_form = -1;
+    r->html = html;
+    r->html_len = html_len;
     r->spans = spans;
     r->reader = (opts & PF_OPT_READER) && has_reader_root(html, html_len);
     if (reader_used) *reader_used = r->reader;
@@ -887,7 +951,7 @@ static char *render(const char *html, size_t html_len, Links *links, Spans *span
             e = tag_end(html, i, html_len);
             if (closing) {
                 int d = find_open(r, name);
-                if (d >= 0) pop_to(r, d);
+                if (d >= 0) { r->after = e + 1; pop_to(r, d); r->after = 0; }
                 else if (!strcmp(name, "p") || !strcmp(name, "br")) block(r, 0);
             } else if (in_list(name, RAW_EL)) {
                 /* skip to the matching close tag */

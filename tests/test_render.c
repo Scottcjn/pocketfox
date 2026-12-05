@@ -221,7 +221,7 @@ int main(void) {
     expect_span("<h2>Head</h2>", "Head", PF_BOLD | PF_HEADING(2), "<h2> -> bold heading level 2");
     expect_link("<a href=\"/s\" aria-label=\"Search\"><svg></svg></a>", 0, "Search", "/s",
                 "icon link named by aria-label");
-    expect_link("<a href=\"/i\"><img src=l.png alt=\"Logo\"></a>", 0, "Logo", "/i",
+    expect_link("<a href=\"/i\"><img src=l.png alt=\"Acme Corp\"></a>", 0, "Acme Corp", "/i",
                 "image link named by its alt text");
     expect_link("<a href=\"/c\"><img alt=\"Photo\"><h3>Story</h3></a>", 0, "Story", "/c",
                 "alt text not shown when the link has text");
@@ -310,6 +310,33 @@ int main(void) {
     }
     expect_nlinks("<h2>History<span class=\"mw-editsection\"><span class=\"mw-editsection-bracket\">[</span>"
                   "<a href=\"/w/index.php?action=edit\">edit</a>]</span></h2>", 0, "MediaWiki [edit] links left out");
+    /* generic alt text counts as no alt text */
+    expect_link("<a href=/x><img src=/i.svg alt=\"Icon\"></a>", 0, "[link]", "/x",
+                "generic alt 'icon' does not name a link");
+    expect_link("<a href=/x><img src=/p.jpg width=300 alt=PHOTO></a>", 0, "[image]",
+                PF_HREF_IMAGE "/p.jpg", "generic alt is case-insensitive, picture offered");
+    expect_link("<a href=/x><img src=/i.svg alt=\"icon of a book\"></a>", 0, "icon of a book", "/x",
+                "generic word inside longer alt still names the link");
+    expect_link("<img src=/p.jpg alt=image>", 0, "[image]", PF_HREF_IMAGE "/p.jpg",
+                "standalone image with generic alt");
+    /* nameless image links to MediaWiki file pages are decorations */
+    expect_nlinks("<a href=\"/wiki/File:Q.svg\"><img src=/q.svg alt=icon></a>", 0,
+                  "File: page image link left out");
+    expect_nlinks("<a href=\"https://en.wikipedia.org/wiki/Image:Q.png\"><img src=/q.png width=16></a>", 0,
+                  "Image: page image link left out");
+    expect_link("<a href=\"/wiki/Cat\"><img src=/q.svg></a>", 0, "[link]", "/wiki/Cat",
+                "other nameless image link keeps [link]");
+    /* image link repeating a neighbouring link's href */
+    expect_nlinks("<a href=/story><img src=/s.jpg alt=\"A woman\"></a>\n<a href=/story>Headline</a>", 1,
+                  "alt-only photo link before same-href text link dropped");
+    expect_link("<a href=/story><img src=/s.jpg alt=\"A woman\"></a><div><a href=/story>Headline</a></div>",
+                0, "Headline", "/story", "headline link kept after dropped photo link");
+    expect_nlinks("<a href=/story>Headline</a> <a href=/story><img src=/s.jpg alt=\"A woman\"></a>", 1,
+                  "alt-only photo link after same-href text link dropped");
+    expect_nlinks("<a href=/story><img src=/s.jpg alt=\"A woman\"></a> and <a href=/story>Headline</a>", 2,
+                  "text between links: both kept");
+    expect_nlinks("<a href=/one><img src=/s.jpg alt=\"A woman\"></a><a href=/two>Headline</a>", 2,
+                  "different hrefs: both kept");
     printf("\n%s\n", fails == 0 ? "ALL PASS" : "FAILED");
     return fails ? 1 : 0;
 }

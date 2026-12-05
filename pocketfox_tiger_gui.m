@@ -25,6 +25,7 @@
 #include "pocketfox_render.h"
 #include "pocketfox_cache.h"
 #include "pocketfox_cookies.h"
+#include "pocketfox_history.h"
 
 /* Forward declarations from pocketfox_ssl_tiger.c */
 extern int pocketfox_ssl_init(void);
@@ -216,7 +217,25 @@ typedef struct {
     HttpResponse *resp;
 } PfLoad;
 
-@interface PocketFoxApp : NSObject {
+/* ~/Library/Application Support/PocketFox/<name> (folder made if needed). */
+static NSString *support_file(NSString *name) {
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:
+                         @"Library/Application Support/PocketFox"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir attributes:nil];
+    return [dir stringByAppendingPathComponent:name];
+}
+
+static NSString *cookie_file(void) { return support_file(@"cookies.txt"); }
+static NSString *history_file(void) { return support_file(@"history.txt"); }
+
+/* Shared by every window. */
+static Bookmarks       g_bookmarks;
+static int             g_readerMode = 1;   /* show only <main>/<article> when the page has one */
+static int             g_preferLite = 1;   /* rewrite CNN/NPR to their text editions */
+static NSMutableArray *g_browsers;         /* every open browser window's controller */
+
+/* One browser window: its page, its Back/Forward list, its loads. */
+@interface PfBrowser : NSObject {
     NSWindow     *window;
     NSTextField  *urlField;
     NSTextView   *contentView;
@@ -227,16 +246,17 @@ typedef struct {
     NSButton     *bookmarkBtn;
     NSPopUpButton *bookmarkMenu;
     History       history;
-    Bookmarks     bookmarks;
     char          pageTitle[256];
     int           viewSource;
-    int           readerMode;   /* show only <main>/<article> when the page has one */
     PfLoad       *currentLoad;  /* the load in progress, or NULL */
     NSMutableArray *pageForms;  /* NSDictionary per PfForm of the shown page */
     char          pageURL[2048];
-    int           preferLite;   /* rewrite CNN/NPR to their text editions */
     int           loadGen;      /* bumped per navigation; stale results are dropped */
 }
++ (PfBrowser *)openWindowWithURL:(NSString *)url;
++ (void)refreshAllBookmarkMenus;
++ (void)rerenderAll;
+- (NSWindow *)window;
 - (void)createUI;
 - (void)navigateTo:(NSString *)url pushHistory:(BOOL)push;
 - (void)goAction:(id)sender;
@@ -245,14 +265,10 @@ typedef struct {
 - (void)forwardAction:(id)sender;
 - (void)addBookmarkAction:(id)sender;
 - (void)removeBookmarkAction:(id)sender;
-- (void)zoomAction:(id)sender;
 - (void)rerender;
 - (void)bookmarkSelected:(id)sender;
 - (void)viewSourceAction:(id)sender;
-- (void)readerModeAction:(id)sender;
-- (void)liteModeAction:(id)sender;
 - (void)openLocationAction:(id)sender;
-- (void)clearCookiesAction:(id)sender;
 - (void)submitForm:(int)idx;
 - (NSString *)promptWithTitle:(NSString *)title;
 - (void)loadImage:(NSString *)linkValue;
@@ -271,15 +287,70 @@ typedef struct {
                 note:(NSString *)note seconds:(double)secs;
 @end
 
-@implementation PocketFoxApp
+@implementation PfBrowser
+
+/* New window, cascaded from the last one; loads url if given. */
++ (PfBrowser *)openWindowWithURL:(NSString *)url {
+    PfBrowser *b = [[PfBrowser alloc] init];
+    if (!g_browsers) g_browsers = [[NSMutableArray alloc] init];
+    [g_browsers addObject:b];   /* the array owns it until its window closes */
+    [b release];
+    [b createUI];
+    if (url && [url length]) [b openStartURL:url];
+    return b;
+}
+
++ (void)refreshAllBookmarkMenus {
+    unsigned i;
+    for (i = 0; i < [g_browsers count]; i++)
+        [[g_browsers objectAtIndex:i] rebuildBookmarkMenu];
+}
+
++ (void)rerenderAll {
+    unsigned i;
+    for (i = 0; i < [g_browsers count]; i++)
+        [[g_browsers objectAtIndex:i] rerender];
+}
+
+- (NSWindow *)window {
+    return window;
+}
+
+/* The window is closing: drop its loads (their threads still hold a
+ * reference to this object until they finish; bumping loadGen makes
+ * their results be thrown away), then let it go. */
+- (void)windowWillClose:(NSNotification *)n {
+    if (currentLoad) {
+        currentLoad->cancel = 1;
+        currentLoad = NULL;
+    }
+    loadGen++;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    [contentView setDelegate:nil];
+    [window setDelegate:nil];
+    [[self retain] autorelease];   /* outlive this notification */
+    [g_browsers removeObject:self];
+}
+
+- (void)dealloc {
+    [backBtn release];
+    [fwdBtn release];
+    [urlField release];
+    [goBtn release];
+    [bookmarkBtn release];
+    [bookmarkMenu release];
+    [contentView release];
+    [statusBar release];
+    [pageForms release];
+    [window release];
+    [super dealloc];
+}
 
 - (void)createUI {
+    static NSPoint cascade = { 0, 0 };
     history_init(&history);
-    bookmarks_load(&bookmarks);
     pageTitle[0] = '\0';
     viewSource = 0;
-    readerMode = 1;
-    preferLite = 1;
     pageForms = [[NSMutableArray alloc] init];
     pageURL[0] = '\0';
 
@@ -293,6 +364,9 @@ typedef struct {
 
     [window setTitle:@"PocketFox"];
     [window setMinSize:NSMakeSize(500, 400)];
+    [window setReleasedWhenClosed:NO];   /* released in dealloc */
+    [window setDelegate:self];           /* windowWillClose:, and menu actions reach us */
+    cascade = [window cascadeTopLeftFromPoint:cascade];
 
     NSView *content = [window contentView];
 
@@ -380,6 +454,7 @@ typedef struct {
 
     [scrollView setDocumentView:contentView];
     [content addSubview:scrollView];
+    [scrollView release];
 
     /* ---- Status bar ---- */
     statusBar = [[NSTextField alloc] initWithFrame:NSMakeRect(10, 2, 840, 20)];
@@ -419,14 +494,14 @@ typedef struct {
     [bookmarkMenu removeAllItems];
     [bookmarkMenu addItemWithTitle:@"Bookmarks"];
 
-    if (bookmarks.count == 0) {
+    if (g_bookmarks.count == 0) {
         [bookmarkMenu addItemWithTitle:@"(no bookmarks)"];
         [[bookmarkMenu lastItem] setEnabled:NO];
     } else {
         int i;
-        for (i = 0; i < bookmarks.count; i++) {
-            NSString *title = [NSString stringWithUTF8String:bookmarks.titles[i]];
-            if (!title) title = [NSString stringWithCString:bookmarks.titles[i]
+        for (i = 0; i < g_bookmarks.count; i++) {
+            NSString *title = [NSString stringWithUTF8String:g_bookmarks.titles[i]];
+            if (!title) title = [NSString stringWithCString:g_bookmarks.titles[i]
                                                    encoding:NSISOLatin1StringEncoding];
             [bookmarkMenu addItemWithTitle:title];
             [[bookmarkMenu lastItem] setTag:i];
@@ -485,7 +560,7 @@ static NSString *kb(size_t n) {
     }
     /* Text-only editions of heavy news sites: CNN's front page is 7 MB,
      * lite.cnn.com 270 KB. */
-    if (preferLite) {
+    if (g_preferLite) {
         char litebuf[2048];
         if (pf_lite_rewrite([urlString UTF8String], litebuf, sizeof(litebuf))) {
             NSString *l = [NSString stringWithUTF8String:litebuf];
@@ -624,6 +699,9 @@ static NSString *kb(size_t n) {
     if (push) {
         history_push(&history, resp->final_url);
         [self updateNavButtons];
+        /* A new visit (not Back, not a re-render) goes in the History menu. */
+        if (resp->status_code >= 200 && resp->status_code < 300)
+            pf_history_visit(resp->final_url, pageTitle, time(NULL));
     }
     (void)requested;
 }
@@ -650,7 +728,7 @@ static NSFont *font_for_style(unsigned style) {
 /* Render HTML into the content view with clickable links. Returns the number
  * of links made clickable (http/https targets only). */
 - (int)showRenderedHTML:(const char *)body length:(size_t)len baseURL:(const char *)base {
-    PfPage *page = pf_render_page_opts(body, len, readerMode ? PF_OPT_READER : 0);
+    PfPage *page = pf_render_page_opts(body, len, g_readerMode ? PF_OPT_READER : 0);
     NSString *text;
     BOOL utf8 = YES;
     NSMutableAttributedString *as;
@@ -797,6 +875,11 @@ static NSFont *font_for_style(unsigned style) {
     if (pf_unwrap_redirect([url UTF8String], real, sizeof(real))) {
         NSString *r = [NSString stringWithUTF8String:real];
         if (r) url = r;
+    }
+    /* Cmd-click: open in a new window, keep this page. */
+    if ([[NSApp currentEvent] modifierFlags] & NSCommandKeyMask) {
+        [PfBrowser openWindowWithURL:url];
+        return YES;
     }
     viewSource = 0;
     [self navigateTo:url pushHistory:YES];
@@ -1060,15 +1143,15 @@ static NSFont *font_for_style(unsigned style) {
 - (void)addBookmarkAction:(id)sender {
     int r;
     if (!pageURL[0]) { [self setStatus:@"No page to bookmark"]; return; }
-    r = bookmarks_add(&bookmarks, pageURL, pageTitle);
-    [self rebuildBookmarkMenu];
+    r = bookmarks_add(&g_bookmarks, pageURL, pageTitle);
+    [PfBrowser refreshAllBookmarkMenus];
     [self setStatus:r > 0 ? @"Bookmark added" : r == 0 ? @"Already bookmarked"
                           : @"Bookmarks full (50)"];
 }
 
 - (void)removeBookmarkAction:(id)sender {
-    if (pageURL[0] && bookmarks_remove(&bookmarks, pageURL)) {
-        [self rebuildBookmarkMenu];
+    if (pageURL[0] && bookmarks_remove(&g_bookmarks, pageURL)) {
+        [PfBrowser refreshAllBookmarkMenus];
         [self setStatus:@"Bookmark removed"];
     } else {
         [self setStatus:@"This page is not bookmarked"];
@@ -1077,8 +1160,8 @@ static NSFont *font_for_style(unsigned style) {
 
 - (void)bookmarkSelected:(id)sender {
     int idx = (int)[[bookmarkMenu selectedItem] tag];
-    if (idx >= 0 && idx < bookmarks.count) {
-        NSString *url = [NSString stringWithUTF8String:bookmarks.urls[idx]];
+    if (idx >= 0 && idx < g_bookmarks.count) {
+        NSString *url = [NSString stringWithUTF8String:g_bookmarks.urls[idx]];
         viewSource = 0;
         [self navigateTo:url pushHistory:YES];
     }
@@ -1086,18 +1169,8 @@ static NSFont *font_for_style(unsigned style) {
 
 - (void)viewSourceAction:(id)sender {
     viewSource = !viewSource;
-    /* Reload current page in source mode */
-    NSString *url = [urlField stringValue];
-    if ([url length] > 0) {
-        [self navigateTo:url pushHistory:NO];
-    }
-}
-
-- (void)readerModeAction:(id)sender {
-    readerMode = !readerMode;
-    if ([sender respondsToSelector:@selector(setState:)])
-        [sender setState:readerMode ? NSOnState : NSOffState];
-    [self rerender];
+    /* Show the loaded page again, as source or rendered (from the cache) */
+    if (pageURL[0]) [self navigateTo:[NSString stringWithUTF8String:pageURL] pushHistory:NO];
 }
 
 /* Show the current page again (from the page cache) after a display
@@ -1105,6 +1178,47 @@ static NSFont *font_for_style(unsigned style) {
 - (void)rerender {
     NSString *u = pageURL[0] ? [NSString stringWithUTF8String:pageURL] : nil;
     if (!viewSource && u) [self navigateTo:u pushHistory:NO];
+}
+
+/* Cmd-L: focus the URL bar with its text selected, ready to type over. */
+- (void)openLocationAction:(id)sender {
+    [window makeFirstResponder:urlField];
+    [urlField selectText:sender];
+}
+
+@end
+
+/* ============================================
+ * Application delegate: app-wide settings and windows
+ * ============================================ */
+
+@interface PfAppDelegate : NSObject
+- (void)newWindowAction:(id)sender;
+- (void)readerModeAction:(id)sender;
+- (void)liteModeAction:(id)sender;
+- (void)zoomAction:(id)sender;
+- (void)clearCookiesAction:(id)sender;
+- (void)historyItemAction:(id)sender;
+- (void)clearHistoryAction:(id)sender;
+@end
+
+@implementation PfAppDelegate
+
+- (void)newWindowAction:(id)sender {
+    [[PfBrowser openWindowWithURL:nil] openLocationAction:sender];
+}
+
+- (void)readerModeAction:(id)sender {
+    g_readerMode = !g_readerMode;
+    if ([sender respondsToSelector:@selector(setState:)])
+        [sender setState:g_readerMode ? NSOnState : NSOffState];
+    [PfBrowser rerenderAll];
+}
+
+- (void)liteModeAction:(id)sender {
+    g_preferLite = !g_preferLite;
+    if ([sender respondsToSelector:@selector(setState:)])
+        [sender setState:g_preferLite ? NSOnState : NSOffState];
 }
 
 - (void)zoomAction:(id)sender {
@@ -1118,41 +1232,78 @@ static NSFont *font_for_style(unsigned style) {
     if (steps[cur] == g_zoom) return;
     g_zoom = steps[cur];
     [[NSUserDefaults standardUserDefaults] setFloat:g_zoom forKey:@"TextZoom"];
-    [self rerender];
-}
-
-static NSString *cookie_file(void) {
-    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:
-                         @"Library/Application Support/PocketFox"];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir attributes:nil];
-    return [dir stringByAppendingPathComponent:@"cookies.txt"];
-}
-
-- (void)applicationWillTerminate:(NSNotification *)n {
-    http_close_idle();   /* also saves the TLS session cleanly */
-    pf_cookies_save([cookie_file() fileSystemRepresentation], time(NULL));
-}
-
-/* Cmd-L: focus the URL bar with its text selected, ready to type over. */
-- (void)openLocationAction:(id)sender {
-    [window makeFirstResponder:urlField];
-    [urlField selectText:sender];
-}
-
-- (void)liteModeAction:(id)sender {
-    preferLite = !preferLite;
-    if ([sender respondsToSelector:@selector(setState:)])
-        [sender setState:preferLite ? NSOnState : NSOffState];
+    [PfBrowser rerenderAll];
 }
 
 - (void)clearCookiesAction:(id)sender {
     pf_cookies_clear();
     unlink([cookie_file() fileSystemRepresentation]);
-    [self setStatus:@"Cookies cleared"];
+    [[g_browsers lastObject] setStatus:@"Cookies cleared"];
 }
 
+- (void)applicationWillTerminate:(NSNotification *)n {
+    http_close_idle();   /* also saves the TLS session cleanly */
+    pf_cookies_save([cookie_file() fileSystemRepresentation], time(NULL));
+    pf_history_save([history_file() fileSystemRepresentation]);
+}
+
+/* The History menu is rebuilt each time it opens (NSMenu delegate):
+ * the 25 most recent pages, newest first, then Clear History. */
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    size_t i, n = pf_history_count();
+    while ([menu numberOfItems] > 0) [menu removeItemAtIndex:0];
+    if (n == 0) {
+        [[menu addItemWithTitle:@"(no history)" action:nil keyEquivalent:@""] setEnabled:NO];
+    }
+    for (i = 0; i < n && i < 25; i++) {
+        const char *url, *title;
+        NSString *t, *u;
+        NSMenuItem *it;
+        if (pf_history_get(i, &url, &title, NULL) != 0) break;
+        u = [NSString stringWithUTF8String:url];
+        t = title[0] ? [NSString stringWithUTF8String:title] : nil;
+        if (!u) continue;
+        if (!t) t = u;
+        if ([t length] > 60) {   /* cut on a whole character */
+            NSRange r = [t rangeOfComposedCharacterSequenceAtIndex:57];
+            t = [[t substringToIndex:r.location] stringByAppendingString:@"..."];
+        }
+        it = [menu addItemWithTitle:t action:@selector(historyItemAction:) keyEquivalent:@""];
+        [it setTarget:self];
+        [it setRepresentedObject:u];
+        [it setToolTip:u];
+    }
+    [menu addItem:[NSMenuItem separatorItem]];
+    [[menu addItemWithTitle:@"Clear History" action:@selector(clearHistoryAction:)
+              keyEquivalent:@""] setTarget:self];
+}
+
+/* Open a History item in the front window, or a new one if none is open. */
+- (void)historyItemAction:(id)sender {
+    NSString *url = [sender representedObject];
+    id front = [[NSApp mainWindow] delegate];
+    if (!url) return;
+    if ([front isKindOfClass:[PfBrowser class]])
+        [front navigateTo:url pushHistory:YES];
+    else
+        [PfBrowser openWindowWithURL:url];
+}
+
+- (void)clearHistoryAction:(id)sender {
+    pf_history_clear();
+    unlink([history_file() fileSystemRepresentation]);
+    [[g_browsers lastObject] setStatus:@"History cleared"];
+}
+
+/* Like other Mac browsers, closing the last window leaves the app
+ * running; clicking its Dock icon opens a new window. */
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
-    return YES;
+    return NO;
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
+    if (![g_browsers count]) [PfBrowser openWindowWithURL:nil];
+    return NO;
 }
 
 @end
@@ -1173,8 +1324,10 @@ int main(int argc, char *argv[]) {
 
     [NSApplication sharedApplication];
 
-    PocketFoxApp *app = [[PocketFoxApp alloc] init];
+    PfAppDelegate *app = [[PfAppDelegate alloc] init];
     [NSApp setDelegate:app];
+    bookmarks_load(&g_bookmarks);
+    pf_history_load([history_file() fileSystemRepresentation], time(NULL));
 
     /* ---- Menu bar ---- */
     NSMenu *mainMenu = [[NSMenu alloc] init];
@@ -1189,6 +1342,26 @@ int main(int argc, char *argv[]) {
                        action:@selector(terminate:)
                 keyEquivalent:@"q"];
     [appMenuItem setSubmenu:appMenu];
+    /* Without a nib, Cocoa also needs to be told which menu is the
+     * application menu, or the menu bar shows "PocketFox" twice.
+     * setAppleMenu: exists on 10.4 and 10.5 but is not in their headers. */
+    if ([NSApp respondsToSelector:@selector(setAppleMenu:)])
+        [NSApp performSelector:@selector(setAppleMenu:) withObject:appMenu];
+
+    /* File menu. Window commands (here and in Navigate) have no target:
+     * Cocoa sends them along the responder chain to the front window's
+     * PfBrowser (its window delegate), so they act on that window. */
+    NSMenuItem *fileMenuItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:fileMenuItem];
+    NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
+    [[fileMenu addItemWithTitle:@"New Window" action:@selector(newWindowAction:)
+                  keyEquivalent:@"n"] setTarget:app];
+    [fileMenu addItemWithTitle:@"Open Location..." action:@selector(openLocationAction:)
+                 keyEquivalent:@"l"];
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    [fileMenu addItemWithTitle:@"Close Window" action:@selector(performClose:)
+                 keyEquivalent:@"w"];
+    [fileMenuItem setSubmenu:fileMenu];
 
     /* Edit menu. Without it, text fields get no Cut/Copy/Paste/Select All
      * keys at all: in Cocoa those are menu key equivalents, sent to
@@ -1225,7 +1398,6 @@ int main(int argc, char *argv[]) {
         initWithTitle:@"View Source"
                action:@selector(viewSourceAction:)
         keyEquivalent:@"u"];
-    [srcItem setTarget:app];
     [viewMenu addItem:srcItem];
     NSMenuItem *readerItem = [[NSMenuItem alloc]
         initWithTitle:@"Reader Mode"
@@ -1267,54 +1439,50 @@ int main(int argc, char *argv[]) {
     [mainMenu addItem:navMenuItem];
     NSMenu *navMenu = [[NSMenu alloc] initWithTitle:@"Navigate"];
 
-    NSMenuItem *locItem = [[NSMenuItem alloc]
-        initWithTitle:@"Open Location..." action:@selector(openLocationAction:) keyEquivalent:@"l"];
-    [locItem setTarget:app];
-    [navMenu addItem:locItem];
-    [navMenu addItem:[NSMenuItem separatorItem]];
-
     NSMenuItem *backItem = [[NSMenuItem alloc]
         initWithTitle:@"Back" action:@selector(backAction:) keyEquivalent:@"["];
-    [backItem setTarget:app];
     [navMenu addItem:backItem];
 
     NSMenuItem *fwdItem = [[NSMenuItem alloc]
         initWithTitle:@"Forward" action:@selector(forwardAction:) keyEquivalent:@"]"];
-    [fwdItem setTarget:app];
     [navMenu addItem:fwdItem];
 
     NSMenuItem *stopItem = [[NSMenuItem alloc]
         initWithTitle:@"Stop" action:@selector(stopAction:) keyEquivalent:@"."];
-    [stopItem setTarget:app];
     [navMenu addItem:stopItem];
     [navMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *bmItem = [[NSMenuItem alloc]
         initWithTitle:@"Bookmark This Page" action:@selector(addBookmarkAction:) keyEquivalent:@"d"];
-    [bmItem setTarget:app];
     [navMenu addItem:bmItem];
     NSMenuItem *unbmItem = [[NSMenuItem alloc]
         initWithTitle:@"Remove Bookmark for This Page" action:@selector(removeBookmarkAction:)
         keyEquivalent:@""];
-    [unbmItem setTarget:app];
     [navMenu addItem:unbmItem];
 
     [navMenuItem setSubmenu:navMenu];
 
+    /* History menu: filled in when it opens (PfAppDelegate menuNeedsUpdate:) */
+    NSMenuItem *histMenuItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:histMenuItem];
+    NSMenu *histMenu = [[NSMenu alloc] initWithTitle:@"History"];
+    [histMenu setDelegate:app];
+    [histMenuItem setSubmenu:histMenu];
+
     [NSApp setMainMenu:mainMenu];
 
-    /* Create UI */
-    [app createUI];
-
-    /* Optional start page: PocketFox.app/Contents/MacOS/PocketFox URL.
-     * Arguments starting with "-" are skipped (Finder passes -psn_0_NNN). */
+    /* First window, with an optional start page:
+     * PocketFox.app/Contents/MacOS/PocketFox URL. Arguments starting
+     * with "-" are skipped (Finder passes -psn_0_NNN). */
     {
+        NSString *start = nil;
         int i;
         for (i = 1; i < argc; i++) {
             if (argv[i][0] != '-') {
-                [app openStartURL:[NSString stringWithUTF8String:argv[i]]];
+                start = [NSString stringWithUTF8String:argv[i]];
                 break;
             }
         }
+        [PfBrowser openWindowWithURL:start];
     }
 
     /* Run */
