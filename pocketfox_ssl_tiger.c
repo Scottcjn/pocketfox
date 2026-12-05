@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 #include "pocketfox_ssl.h"
 
 #ifdef HAVE_MBEDTLS
@@ -48,6 +49,10 @@ struct PocketFoxSSL {
     volatile const int *cancel;   /* if set and nonzero, connect/read give up */
     int cert_checks;              /* certificate verifications in this handshake */
     int used_cached_session;
+#ifdef HAVE_MBEDTLS
+    mbedtls_x509_time leaf_from, leaf_to;   /* the server certificate's dates */
+    int have_leaf_dates;
+#endif
 };
 
 static int g_ssl_initialized = 0;
@@ -71,6 +76,27 @@ int pocketfox_ssl_get_insecure(void) {
 /* Start the crypto subsystem. Safe to call more than once. Returns 0 on
  * success, -1 if no secure random source is available (TLS then refuses
  * to connect). */
+
+#ifdef HAVE_MBEDTLS
+/* "YYYY-MM-DD" (UTC) for t, computed by hand: gmtime() is not
+ * thread-safe and Tiger hides gmtime_r() in strict C99 mode. */
+static void ymd_string(time_t t, char *out, size_t outsz) {
+    long days = (long)(t / 86400), y, m, d, era, doe, yoe, doy, mp;
+    if (t < 0) days = 0;
+    days += 719468;                 /* days from 0000-03-01 to 1970-01-01 */
+    era = days / 146097;
+    doe = days - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    y = yoe + era * 400;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp < 10 ? mp + 3 : mp - 9;
+    if (m <= 2) y++;
+    snprintf(out, outsz, "%04ld-%02ld-%02ld", y, m, d);
+}
+#endif
+
 static int crypto_start(void) {
 #ifdef HAVE_MBEDTLS
     return psa_crypto_init() == PSA_SUCCESS ? 0 : -1;
@@ -99,8 +125,13 @@ int pocketfox_ssl_init(void) {
  * once built, so one copy serves every connection: on a G4/G5 that is
  * real CPU time saved per page.
  *
- * Not thread-safe: callers must not use PocketFox TLS from two threads at
- * once (pocketfox_http.c serializes all fetches with one lock).
+ * Thread-safe: a page load and a download may run TLS connections on
+ * two threads at once. g_ssl_lock guards everything shared here (CA
+ * roots, the two configurations, the session cache, the counters); it is
+ * never held across network I/O. Each connection's own mbedtls_ssl_context
+ * belongs to one thread. mbedTLS itself must be built with
+ * MBEDTLS_THREADING_C + MBEDTLS_THREADING_PTHREAD (build_mbedtls_tiger.sh)
+ * so its random generator can be shared.
  * ============================================ */
 #ifdef HAVE_MBEDTLS
 static mbedtls_x509_crt   g_cacert;
@@ -125,6 +156,7 @@ typedef struct {
 static SessionSlot   g_sessions[SESSION_SLOTS];
 static unsigned long g_session_clock = 0;
 static unsigned long g_stat_full = 0, g_stat_resumed = 0;
+static pthread_mutex_t g_ssl_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void ca_load(void) {
     const char *home = getenv("HOME");
@@ -240,8 +272,16 @@ static void session_save(PocketFoxSSL *ctx) {
 }
 
 static int count_verify(void *p, mbedtls_x509_crt *crt, int depth, uint32_t *flags) {
-    (void)crt; (void)flags;
-    if (depth == 0) ((PocketFoxSSL *)p)->cert_checks++;
+    (void)flags;
+    if (depth == 0) {
+        PocketFoxSSL *c = (PocketFoxSSL *)p;
+        c->cert_checks++;
+        /* Kept for the error message: the peer certificate is not
+         * available from the context after a failed handshake. */
+        c->leaf_from = crt->valid_from;
+        c->leaf_to = crt->valid_to;
+        c->have_leaf_dates = 1;
+    }
     return 0;   /* only counts; the verification result is mbedTLS's */
 }
 #endif /* HAVE_MBEDTLS */
@@ -249,6 +289,7 @@ static int count_verify(void *p, mbedtls_x509_crt *crt, int depth, uint32_t *fla
 void pocketfox_ssl_shutdown(void) {
 #ifdef HAVE_MBEDTLS
     int k;
+    pthread_mutex_lock(&g_ssl_lock);
     sessions_clear();
     for (k = 0; k < 2; k++) {
         if (g_conf_ready[k]) mbedtls_ssl_config_free(&g_conf[k]);
@@ -256,14 +297,17 @@ void pocketfox_ssl_shutdown(void) {
     }
     if (g_ca_state != 0) mbedtls_x509_crt_free(&g_cacert);
     g_ca_state = 0;
+    pthread_mutex_unlock(&g_ssl_lock);
 #endif
     g_ssl_initialized = 0;
 }
 
 void pocketfox_ssl_stats(unsigned long *full, unsigned long *resumed) {
 #ifdef HAVE_MBEDTLS
+    pthread_mutex_lock(&g_ssl_lock);
     if (full) *full = g_stat_full;
     if (resumed) *resumed = g_stat_resumed;
+    pthread_mutex_unlock(&g_ssl_lock);
 #else
     if (full) *full = 0;
     if (resumed) *resumed = 0;
@@ -288,7 +332,9 @@ PocketFoxSSL* pocketfox_ssl_new(void) {
                      "Crypto init failed: no secure random source");
             return ctx;
         }
+        pthread_mutex_lock(&g_ssl_lock);   /* builds the shared config once */
         conf = conf_get(ctx->insecure, ctx->last_error, sizeof(ctx->last_error));
+        pthread_mutex_unlock(&g_ssl_lock);
         if (!conf) return ctx;
         ret = mbedtls_ssl_setup(&ctx->ssl, conf);
         if (ret != 0) {
@@ -367,11 +413,13 @@ int pocketfox_ssl_connect(PocketFoxSSL* ctx, const char* hostname, int port) {
         return -1;
     }
 
+    pthread_mutex_lock(&g_ssl_lock);   /* set_session copies the cached session */
     cached = session_find(hostname, port, ctx->insecure);
     if (cached && mbedtls_ssl_set_session(&ctx->ssl, &cached->sess) == 0) {
         ctx->used_cached_session = 1;
         cached->stamp = ++g_session_clock;
     }
+    pthread_mutex_unlock(&g_ssl_lock);
 
     mbedtls_ssl_set_bio(&ctx->ssl, &ctx->server_fd,
                         mbedtls_net_send, NULL, mbedtls_net_recv_timeout);
@@ -388,15 +436,37 @@ int pocketfox_ssl_connect(PocketFoxSSL* ctx, const char* hostname, int port) {
             uint32_t flags = mbedtls_ssl_get_verify_result(&ctx->ssl);
             if (flags & (MBEDTLS_X509_BADCERT_FUTURE |
                          MBEDTLS_X509_BADCERT_EXPIRED)) {
-                /* Vintage Macs with dead PRAM batteries reset their
-                 * clocks, which makes every certificate look invalid.
-                 * This is the #1 cause of this error on real hardware. */
-                snprintf(ctx->last_error, sizeof(ctx->last_error),
-                         "Certificate date check failed for %s. If this "
-                         "happens on EVERY site, your Mac's clock is "
-                         "probably wrong (dead PRAM battery?) — set the "
-                         "date in System Preferences and try again.",
-                         hostname);
+                /* Two different causes: the site let its certificate
+                 * expire (its problem), or this Mac's clock is behind,
+                 * often a dead PRAM battery (every site then fails). Say
+                 * which, with both dates. */
+                char today[16], until[16];
+                int peer = ctx->have_leaf_dates;
+                ymd_string(time(NULL), today, sizeof(today));
+                until[0] = '\0';
+                if ((flags & MBEDTLS_X509_BADCERT_EXPIRED) && peer) {
+                    snprintf(until, sizeof(until), "%04d-%02d-%02d", ctx->leaf_to.year,
+                             ctx->leaf_to.mon, ctx->leaf_to.day);
+                    snprintf(ctx->last_error, sizeof(ctx->last_error),
+                             "The certificate for %s expired on %s (this Mac's date is %s). "
+                             "The site has to renew it. If EVERY site shows this, "
+                             "check your Mac's date in System Preferences.",
+                             hostname, until, today);
+                } else if (peer) {
+                    snprintf(until, sizeof(until), "%04d-%02d-%02d", ctx->leaf_from.year,
+                             ctx->leaf_from.mon, ctx->leaf_from.day);
+                    snprintf(ctx->last_error, sizeof(ctx->last_error),
+                             "The certificate for %s is valid from %s, but this Mac's date "
+                             "is %s. Your Mac's clock is probably behind (dead PRAM "
+                             "battery?): set the date in System Preferences and try again.",
+                             hostname, until, today);
+                } else {
+                    snprintf(ctx->last_error, sizeof(ctx->last_error),
+                             "Certificate date check failed for %s (this Mac's date is %s). "
+                             "If EVERY site shows this, your Mac's clock is probably wrong "
+                             "(dead PRAM battery?): set the date in System Preferences.",
+                             hostname, today);
+                }
             } else {
                 char vrfy[160];
                 vrfy[0] = '\0';
@@ -418,8 +488,10 @@ int pocketfox_ssl_connect(PocketFoxSSL* ctx, const char* hostname, int port) {
         return -1;
     }
 
+    pthread_mutex_lock(&g_ssl_lock);
     if (ctx->cert_checks == 0 && !ctx->insecure) g_stat_resumed++;
     else g_stat_full++;
+    pthread_mutex_unlock(&g_ssl_lock);
     printf("[PocketFox] TLS connected! Version: %s, Cipher: %s%s\n",
            mbedtls_ssl_get_version(&ctx->ssl),
            mbedtls_ssl_get_ciphersuite(&ctx->ssl),
@@ -477,7 +549,9 @@ void pocketfox_ssl_close(PocketFoxSSL* ctx) {
     if (!ctx) return;
 #ifdef HAVE_MBEDTLS
     if (ctx->is_connected) {
+        pthread_mutex_lock(&g_ssl_lock);
         session_save(ctx);
+        pthread_mutex_unlock(&g_ssl_lock);
         mbedtls_ssl_close_notify(&ctx->ssl);
         mbedtls_net_free(&ctx->server_fd);
     }
@@ -508,12 +582,16 @@ int pocketfox_ssl_load_ca_bundle(PocketFoxSSL* ctx, const char* path) {
             return -1;
         }
         if (ret > 0) printf("[PocketFox] Warning: %d certs in %s skipped\n", ret, path);
+        /* Not while connections are being set up: they read g_cacert. Call
+         * this at startup or from Preferences, with no loads running. */
+        pthread_mutex_lock(&g_ssl_lock);
         ca_load();
         if (g_ca_state != 0) mbedtls_x509_crt_free(&g_cacert);
         g_cacert = fresh;
         g_ca_state = 1;
         if (g_conf_ready[0]) mbedtls_ssl_conf_ca_chain(&g_conf[0], &g_cacert, NULL);
         sessions_clear();
+        pthread_mutex_unlock(&g_ssl_lock);
         return 0;
     }
 #else

@@ -74,6 +74,18 @@ rm -rf "$WORK" && mkdir -p "$WORK"
 SRC=$WORK/mbedtls-$V
 T=$SRC/tf-psa-crypto
 
+# Thread safety: PocketFox runs a download and a page load on two threads,
+# each with its own TLS connection, sharing mbedTLS's random generator and
+# key store. Turn on mbedTLS's pthread locking in the config header itself
+# (not with -D), so the library and every program built against the
+# installed headers agree on the structure layouts.
+CFG=$T/include/psa/crypto_config.h
+sed -e 's|^//#define MBEDTLS_THREADING_C$|#define MBEDTLS_THREADING_C|' \
+    -e 's|^//#define MBEDTLS_THREADING_PTHREAD$|#define MBEDTLS_THREADING_PTHREAD|' \
+    "$CFG" > "$CFG.new" && mv "$CFG.new" "$CFG"
+grep -q '^#define MBEDTLS_THREADING_C$' "$CFG" && grep -q '^#define MBEDTLS_THREADING_PTHREAD$' "$CFG" \
+    || die "could not enable MBEDTLS_THREADING_C/PTHREAD in $CFG"
+
 # gnu99, not c99: strict C99 makes Tiger's headers hide POSIX declarations.
 # The two *_ALT options take mbedtls_ms_time() and mbedtls_platform_gmtime_r()
 # from mbedtls_tiger_compat.c: the built-in versions need clock_gettime()
@@ -122,7 +134,7 @@ cp "$SRC/LICENSE" "$PREFIX/LICENSE-mbedtls"
 if [ "$RUN_TESTS" = 1 ]; then
     echo "==   self-test"
     $CC $CFLAGS -I"$PREFIX/include" -o "$WORK/selftest" "$SRC/programs/test/selftest.c" \
-        -L"$PREFIX/lib" -lmbedtls -lmbedx509 -ltfpsacrypto 2>>"$WORK/build.log"
+        -L"$PREFIX/lib" -lmbedtls -lmbedx509 -ltfpsacrypto -lpthread 2>>"$WORK/build.log"
     "$WORK/selftest" > "$WORK/selftest.log" 2>&1 || { tail -20 "$WORK/selftest.log"; die "mbedTLS self-test failed"; }
     tail -3 "$WORK/selftest.log"
 fi

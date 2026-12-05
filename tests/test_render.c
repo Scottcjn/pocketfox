@@ -81,6 +81,213 @@ static void expect_span(const char *html, const char *text, unsigned style, cons
     pf_page_free(pg);
 }
 
+static void check(int ok, const char *label) {
+    printf(ok ? "  PASS: %s\n" : "  FAIL: %s\n", label);
+    if (!ok) fails++;
+}
+
+static PfPage *page_of(const char *h) { return pf_render_page(h, strlen(h)); }
+
+static int str_is(const char *a, const char *b) { return a && b && strcmp(a, b) == 0; }
+
+static void test_full_forms(void) {
+    char out[512];
+    {
+        const char *h = "<p>Sign in</p><form method=POST action=/login>"
+                        "<input type=hidden name=goto value=news>"
+                        "<label for=u>User name</label> <input id=u type=text name=acct required>"
+                        "<label>Password <input type=password name=pw></label>"
+                        "<input type=submit value=\"Log in\"></form><p>after</p>";
+        PfPage *pg = page_of(h);
+        PfForm *f = pg && pg->nforms == 1 ? &pg->forms[0] : NULL;
+        check(f && f->method == PF_FORM_POST && !f->simple && !f->unsupported &&
+              str_is(f->title, "Log in") && f->nfields == 4 &&
+              f->fields[0].type == PF_FIELD_HIDDEN && str_is(f->fields[0].value, "news") &&
+              f->fields[1].type == PF_FIELD_TEXT && str_is(f->fields[1].label, "User name") &&
+              f->fields[1].required && !f->fields[2].required &&
+              f->fields[2].type == PF_FIELD_PASSWORD && str_is(f->fields[2].label, "Password") &&
+              f->fields[3].type == PF_FIELD_SUBMIT && str_is(f->fields[3].label, "Log in") &&
+              str_is(f->fields[3].name, "") && str_is(f->action, "/login"),
+              "login form: POST, not simple, fields and labels");
+        check(pg && pg->nlinks == 1 && str_is(pg->links[0].href, PF_HREF_FORM "0") &&
+              strstr(pg->text, "User name [Form: Log in]") &&
+              strncmp(pg->text + pg->links[0].start, "[Form: Log in]", 14) == 0 &&
+              !strstr(pg->text, "news"),
+              "login form: one [Form: title] link at its first visible field, no values shown");
+        check(f && pf_form_encode(f, NULL, NULL, -1, out, sizeof(out)) == 0 &&
+              str_is(out, "goto=news&acct=&pw="),
+              "encode with defaults: empty text fields sent, nameless submit never");
+        {
+            const char *vals[4] = { NULL, "scott b", "p&w=d\xc3\xa9", NULL };
+            check(f && pf_form_encode(f, vals, NULL, 3, out, sizeof(out)) == 0 &&
+                  str_is(out, "goto=news&acct=scott+b&pw=p%26w%3Dd%C3%A9"),
+                  "encode overrides: spaces, & and =, UTF-8");
+            check(f && pf_form_encode(f, vals, NULL, -1, out, 20) == -1 && out[0] == '\0',
+                  "encode into a too-small buffer: -1 and empty");
+        }
+        pf_page_free(pg);
+    }
+    {
+        const char *h = "<form><input placeholder=\"Your city\" name=city>"
+                        "<input type=email name=mail aria-label=\"E-mail\">"
+                        "<label><input type=checkbox name=keep> Keep me</label>"
+                        "<input type=checkbox name=news value=yes checked>"
+                        "<input type=radio name=size value=s checked><input type=radio name=size value=m>"
+                        "<input type=radio name=size value=l>"
+                        "<input type=text name=gone disabled><fieldset disabled><input name=gone2></fieldset>"
+                        "<input type=date name=when value=2026-12-05>"
+                        "<input type=submit name=go value=Go><input type=image name=pic src=x.png>"
+                        "<input type=file name=up form=other></form>";
+        PfPage *pg = page_of(h);
+        PfForm *f = pg && pg->nforms == 1 ? &pg->forms[0] : NULL;
+        int ck[10];
+        size_t k;
+        check(f && f->unsupported && f->nfields == 10 &&
+              str_is(f->fields[0].label, "Your city") && str_is(f->fields[1].label, "E-mail") &&
+              f->fields[1].type == PF_FIELD_EMAIL &&
+              f->fields[2].type == PF_FIELD_CHECKBOX && str_is(f->fields[2].value, "on") &&
+              !f->fields[2].checked && str_is(f->fields[2].label, "Keep me") &&
+              f->fields[3].checked && str_is(f->fields[3].value, "yes") &&
+              str_is(f->fields[3].label, "news") &&
+              f->fields[4].type == PF_FIELD_RADIO && f->fields[4].checked && !f->fields[5].checked &&
+              f->fields[7].type == PF_FIELD_TEXT && str_is(f->fields[7].name, "when") &&
+              f->fields[9].image && str_is(f->fields[9].label, "Submit") &&
+              str_is(f->title, "Go"),
+              "labels by placeholder/aria-label/enclosing label/name; checkbox default on; disabled skipped; date->TEXT");
+        check(pg && strstr(pg->text, "[Form: Go (can't be sent)]") && pg->nlinks == 0,
+              "file input: unsupported, plain text, no link");
+        check(f && pf_form_encode(f, NULL, NULL, 8, out, sizeof(out)) == 0 &&
+              str_is(out, "city=&mail=&news=yes&size=s&when=2026-12-05&go=Go"),
+              "encode defaults: checked boxes, one radio, chosen submit");
+        for (k = 0; f && k < 10; k++) ck[k] = f->fields[k].checked;
+        ck[2] = 1; ck[3] = 0; ck[4] = 0; ck[6] = 1;
+        check(f && pf_form_encode(f, NULL, ck, 9, out, sizeof(out)) == 0 &&
+              str_is(out, "city=&mail=&keep=on&size=l&when=2026-12-05&pic.x=0&pic.y=0"),
+              "encode checked[] overrides: radio group sends only the checked one; image submit");
+        pf_page_free(pg);
+    }
+    {
+        const char *h = "<form method=get action=/s><select name=lang>"
+                        "<optgroup label=Euro><option value=en>English<option selected value=fr>Fran&ccedil;ais &amp; co"
+                        "</optgroup><option>Plain text</option><option disabled>Off</option></select>"
+                        "<textarea name=msg>\nline 1 &lt;b&gt;\n<b>raw</b>  </textarea>"
+                        "<button type=submit name=act value=send>Send <b>it</b></button></form>";
+        PfPage *pg = page_of(h);
+        PfForm *f = pg && pg->nforms == 1 ? &pg->forms[0] : NULL;
+        PfField *sel = f && f->nfields == 3 ? &f->fields[0] : NULL;
+        int ck[3] = { 2, 0, 0 };
+        const char *vals[3] = { NULL, "a\nb", NULL };
+        check(sel && sel->type == PF_FIELD_SELECT && sel->noptions == 3 && sel->checked == 1 &&
+              str_is(sel->option_values[0], "en") && str_is(sel->options[1], "Fran&ccedil;ais & co") &&
+              str_is(sel->option_values[1], "fr") && str_is(sel->value, "fr") &&
+              str_is(sel->options[2], "Plain text") && str_is(sel->option_values[2], "Plain text"),
+              "select: explicit values, selected, value defaults to text, disabled option skipped");
+        check(f && f->nfields == 3 && f->fields[1].type == PF_FIELD_TEXTAREA &&
+              str_is(f->fields[1].value, "line 1 <b>\n<b>raw</b>  ") &&
+              f->fields[2].type == PF_FIELD_SUBMIT && str_is(f->fields[2].label, "Send it") &&
+              str_is(f->title, "Send it") && f->method == PF_FORM_GET && !f->simple,
+              "textarea text with entities; button text as label and title");
+        check(f && pf_form_encode(f, NULL, NULL, 2, out, sizeof(out)) == 0 &&
+              str_is(out, "lang=fr&msg=line+1+%3Cb%3E%0D%0A%3Cb%3Eraw%3C%2Fb%3E++&act=send"),
+              "encode: select value, textarea line breaks as CRLF, button submit");
+        check(f && pf_form_encode(f, vals, ck, -1, out, sizeof(out)) == 0 &&
+              str_is(out, "lang=Plain+text&msg=a%0D%0Ab"),
+              "encode: chosen option index and textarea override");
+        check(pg && strstr(pg->text, "[Form: Send it]") && !strstr(pg->text, "English") &&
+              !strstr(pg->text, "line 1"), "select and textarea text not shown as page text");
+        pf_page_free(pg);
+    }
+    {
+        const char *h = "<form method=post enctype=\"multipart/form-data\"><fieldset><legend>Upload a &quot;photo&quot;</legend>"
+                        "<input name=t></fieldset></form>";
+        PfPage *pg = page_of(h);
+        check(pg && pg->nforms == 1 && pg->forms[0].unsupported &&
+              str_is(pg->forms[0].title, "Upload a \"photo\"") &&
+              strstr(pg->text, "[Form: Upload a \"photo\" (can't be sent)]") && pg->nlinks == 0,
+              "multipart enctype: unsupported; title from legend");
+        pf_page_free(pg);
+    }
+    {
+        const char *h = "<p>a</p><form method=post action=/x><input type=hidden name=t value=1></form><p>b</p>";
+        PfPage *pg = page_of(h);
+        check(pg && pg->nforms == 1 && pg->nlinks == 0 && strncmp(pg->text, "a\n\nb", 4) == 0 &&
+              !strstr(pg->text, "Form"),
+              "hidden-only form renders nothing");
+        pf_page_free(pg);
+    }
+    {
+        const char *h = "<form aria-label=\"Newsletter\" method=post><div style=\"display:none\"><input name=hp></div>"
+                        "<p>Join:</p><input type=email name=e></form>";
+        PfPage *pg = page_of(h);
+        check(pg && pg->nlinks == 1 && strstr(pg->text, "Join:\n\n[Form: Newsletter]"),
+              "title from aria-label; placed at the first shown field, not a hidden honeypot");
+        pf_page_free(pg);
+    }
+    {
+        const char *h = "<form action=/a><input name=q></form><form action=/b method=post>"
+                        "<form action=/nested><input name=x></form><input name=y>";
+        PfPage *pg = page_of(h);
+        check(pg && pg->nforms == 2 && pg->forms[0].simple && !pg->forms[1].simple &&
+              pg->forms[1].nfields == 1 && str_is(pg->forms[1].fields[0].name, "x") &&
+              pg->nlinks == 2 && str_is(pg->links[1].href, PF_HREF_FORM "1"),
+              "nested <form> ignored; form runs to its </form>; field after it is outside");
+        pf_page_free(pg);
+    }
+    {
+        const char *h = "<form><input name=q><input name=where></form>";
+        PfPage *pg = page_of(h);
+        check(pg && pg->nforms == 1 && !pg->forms[0].simple && str_is(pg->forms[0].field, "q") &&
+              strstr(pg->text, "[Form: Form]"), "GET form with two text fields is not simple");
+        pf_page_free(pg);
+    }
+    check(pf_form_get_url("https://x.org/s?old=1#frag", "a=1&b=2", out, sizeof(out)) == 0 &&
+          str_is(out, "https://x.org/s?a=1&b=2"), "pf_form_get_url replaces the query");
+    check(pf_form_get_url("https://x.org/s#frag", "q=", out, sizeof(out)) == 0 &&
+          str_is(out, "https://x.org/s?q="), "pf_form_get_url drops the fragment");
+    check(pf_form_get_url("https://x.org/s", "q=long", out, 10) == -1 && out[0] == '\0',
+          "pf_form_get_url too small: -1 and empty");
+    {
+        char *h = (char *)malloc(70 * 64 + 1);
+        PfPage *pg;
+        int k;
+        h[0] = '\0';
+        for (k = 0; k < 70; k++) sprintf(h + strlen(h), "<form method=post><input name=f%d></form>", k);
+        pg = page_of(h);
+        check(pg && pg->nforms == PF_MAX_FORMS && pg->nlinks == PF_MAX_FORMS &&
+              str_is(pg->forms[63].fields[0].name, "f63"), "70 forms: the first 64 kept");
+        pf_page_free(pg);
+        free(h);
+    }
+    {
+        /* 300 fields and 600 options: capped, no crash */
+        size_t cap = 300 * 24 + 600 * 24 + 200, k;
+        char *h = (char *)malloc(cap);
+        PfPage *pg;
+        strcpy(h, "<form method=post><select name=s>");
+        for (k = 0; k < 600; k++) sprintf(h + strlen(h), "<option>o%lu", (unsigned long)k);
+        strcat(h, "</select>");
+        for (k = 0; k < 300; k++) sprintf(h + strlen(h), "<input name=n%lu>", (unsigned long)k);
+        strcat(h, "</form>");
+        pg = page_of(h);
+        check(pg && pg->nforms == 1 && pg->forms[0].nfields == PF_MAX_FIELDS &&
+              pg->forms[0].fields[0].noptions == PF_MAX_OPTIONS, "field and option caps");
+        pf_page_free(pg);
+        free(h);
+    }
+    {
+        /* unterminated form tag and textarea at the end of the buffer */
+        const char *hs[3] = { "<form method=post><textarea name=t>abc", "<form><select name=s><option>a",
+                              "<form" };
+        int k, ok = 1;
+        for (k = 0; k < 3; k++) {
+            PfPage *pg = pf_render_page(hs[k], strlen(hs[k]));
+            if (!pg) ok = 0;
+            pf_page_free(pg);
+        }
+        check(ok, "truncated forms stay in bounds");
+    }
+}
+
 int main(void) {
     char title[128];
 
@@ -260,8 +467,11 @@ int main(void) {
         if (!ok) { fails++; if (pg) printf("        text [%s] nforms %lu\n", pg->text, (unsigned long)pg->nforms); }
         pf_page_free(pg);
     }
-    expect_nlinks("<form method=post action=/login><input name=user></form>", 0, "POST form: no control");
-    expect_nlinks("<form><input type=checkbox name=c></form>", 0, "form without a text field: no control");
+    /* full forms (these two used to show nothing) */
+    expect_link("<form method=post action=/login><input name=user></form>", 0, "[Form: Form]",
+                PF_HREF_FORM "0", "POST form: [Form: ...] control");
+    expect_link("<form><input type=checkbox name=c></form>", 0, "[Form: Form]",
+                PF_HREF_FORM "0", "form without a text field: [Form: ...] control");
     {
         char out[64];
         int ok = pf_urlencode("a b&c=\xc3\xa9~", out, sizeof(out)) != (size_t)-1 &&
@@ -337,6 +547,7 @@ int main(void) {
                   "text between links: both kept");
     expect_nlinks("<a href=/one><img src=/s.jpg alt=\"A woman\"></a><a href=/two>Headline</a>", 2,
                   "different hrefs: both kept");
+    test_full_forms();
     printf("\n%s\n", fails == 0 ? "ALL PASS" : "FAILED");
     return fails ? 1 : 0;
 }

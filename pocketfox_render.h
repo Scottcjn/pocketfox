@@ -34,12 +34,71 @@ typedef struct {
     unsigned style;    /* PF_BOLD | PF_ITALIC | PF_MONO | PF_HEADING(n) */
 } PfSpan;
 
-/* A GET form with one text field (a search box). The page text shows it
- * as a link whose href is PF_HREF_FORM followed by its index in forms. */
+/* One control of a form, in document order. */
+#define PF_FIELD_TEXT      0   /* also any other text-like <input> type: date, color... */
+#define PF_FIELD_PASSWORD  1
+#define PF_FIELD_EMAIL     2
+#define PF_FIELD_SEARCH    3
+#define PF_FIELD_NUMBER    4
+#define PF_FIELD_URL       5
+#define PF_FIELD_TEL       6
+#define PF_FIELD_TEXTAREA  7
+#define PF_FIELD_CHECKBOX  8
+#define PF_FIELD_RADIO     9
+#define PF_FIELD_SELECT   10
+#define PF_FIELD_HIDDEN   11
+#define PF_FIELD_SUBMIT   12   /* <input type=submit|image>, <button type=submit> */
+
+typedef struct {
+    char   *name;          /* "" only for a nameless SUBMIT (a label, never sent) */
+    int     type;          /* PF_FIELD_* */
+    char   *value;         /* initial value; textarea: its text; checkbox/radio:
+                              the value attribute, default "on"; select: the
+                              value of the initially chosen option (or "") */
+    char   *label;         /* <label for=id>, enclosing <label>, placeholder,
+                              aria-label, else the name. SUBMIT: its text/value,
+                              else "Submit" */
+    int     checked;       /* checkbox/radio: 1 if checked. select: index of the
+                              selected option (default 0) */
+    char  **options;       /* select only: the options' text */
+    char  **option_values; /* select only: their values (default: the text) */
+    size_t  noptions;
+    int     required;
+    int     image;         /* SUBMIT from <input type=image>: sends name.x/name.y */
+} PfField;
+
+#define PF_FORM_GET   0
+#define PF_FORM_POST  1
+
+/* Caps: further forms / fields / options are dropped silently. */
+#define PF_MAX_FORMS    64
+#define PF_MAX_FIELDS  256    /* per form */
+#define PF_MAX_OPTIONS 512    /* per select */
+
+/* A form. The page text shows it as a link whose href is PF_HREF_FORM
+ * followed by its index in forms:
+ *   - simple (a GET form with exactly one text field of type text, search,
+ *     url, email or tel, plus only hidden fields and submit buttons): the
+ *     link reads "[placeholder ...]" at that text field, and action/field/
+ *     hidden with pf_form_url() are all the GUI needs;
+ *   - any other form with a visible control: "[Form: title]" at its first
+ *     visible control; submit it with pf_form_encode() (+ pf_form_get_url()
+ *     for GET, or as an application/x-www-form-urlencoded POST body);
+ *   - unsupported: "[Form: title (can't be sent)]" as plain text, no link;
+ *   - a form with only hidden fields shows nothing.
+ * Inputs outside the <form> that join it with form="id" are NOT collected. */
 typedef struct {
     char *action;      /* as written in the page ("" = the page's own URL) */
-    char *field;       /* name of the text field the user fills in */
-    char *hidden;      /* the other fields, URL-encoded: "a=1&b=2" (or "") */
+    char *field;       /* name of the (first) search-type text field, or "" */
+    char *hidden;      /* hidden fields and checked boxes, URL-encoded: "a=1&b=2" (or "") */
+    int      method;      /* PF_FORM_GET or PF_FORM_POST */
+    int      simple;      /* 1: one-text-field GET search form (see above) */
+    int      unsupported; /* 1: has <input type=file>, enctype multipart/form-data
+                             or text/plain, or method=dialog: cannot be sent */
+    char    *title;       /* <legend>, else aria-label, else the submit button's
+                             text/value, else "Form" */
+    PfField *fields;      /* document order; disabled controls left out */
+    size_t   nfields;
 } PfForm;
 
 #define PF_HREF_FORM   "pocketfox-form:"    /* + decimal index into PfPage.forms */
@@ -74,7 +133,8 @@ typedef struct {
  *   - page mode only: a standalone image becomes a "[image: alt]" link to
  *     PF_HREF_IMAGE + its URL (srcset: the smallest variant >= 400 px wide;
  *     icons, tracking pixels and SVG are left out), and a GET form with a
- *     text field becomes a "[label ...]" link to PF_HREF_FORM + index
+ *     text field becomes a "[label ...]" link to PF_HREF_FORM + index;
+ *     other forms become "[Form: title]" links (see PfForm)
  * Returns NULL on allocation failure. Free with pf_page_free(). */
 PfPage *pf_render_page_opts(const char *html, size_t html_len, unsigned opts);
 PfPage *pf_render_page(const char *html, size_t html_len);   /* opts = 0 */
@@ -83,9 +143,27 @@ void    pf_page_free(PfPage *page);
 /* The URL that submitting form f with text gives: action_abs (the form's
  * action already resolved to an absolute URL) with its query replaced by
  * the hidden fields and field=text, URL-encoded. Returns 0, or -1 if it
- * does not fit in outsz. */
+ * does not fit in outsz (out is then an empty string). */
 int pf_form_url(const char *action_abs, const PfForm *f, const char *text,
                 char *out, size_t outsz);
+
+/* Encode form f as application/x-www-form-urlencoded "a=1&b=2", in document
+ * order. values[i] (if values and values[i] are non-NULL) replaces
+ * fields[i].value for text-like fields and textareas; checked[i] (if checked
+ * is non-NULL) replaces fields[i].checked: the state of a checkbox/radio, the
+ * chosen option index of a select. submit_index is the SUBMIT field used, or
+ * -1. Sent: text-like fields and textareas always (even empty; textarea line
+ * breaks as CRLF), hidden fields, checked checkboxes/radios, each select's
+ * chosen option value, and only the chosen SUBMIT (an image button as
+ * name.x=0&name.y=0). Nameless fields are never sent. Returns 0, or -1 if it
+ * does not fit in outsz (out is then an empty string). */
+int pf_form_encode(const PfForm *f, const char *const *values, const int *checked,
+                   int submit_index, char *out, size_t outsz);
+
+/* The GET URL for an encoded form: action_abs (absolute) with its query
+ * replaced by encoded and its fragment dropped. Returns 0, or -1 if it does
+ * not fit (out is then an empty string). */
+int pf_form_get_url(const char *action_abs, const char *encoded, char *out, size_t outsz);
 
 /* application/x-www-form-urlencoded: space -> '+', A-Z a-z 0-9 * - . _
  * kept, every other byte %XX. Returns the length written, or (size_t)-1

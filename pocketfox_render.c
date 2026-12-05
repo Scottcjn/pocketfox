@@ -165,11 +165,11 @@ static size_t tag_end(const char *html, size_t i, size_t len) {
     return len;
 }
 
-/* Look up attribute `name` in the attribute text [p, end). If present, copy
- * its value (entity-decoded, trimmed; "" for a bare boolean attribute) into
- * val and return 1. */
-static int get_attr(const char *p, const char *end, const char *name,
-                    char *val, size_t valsz) {
+/* Find attribute `name` in the attribute text [p, end). If present, set
+ * [*vs_out, *ve_out) to its raw value (empty for a bare boolean attribute)
+ * and return 1. */
+static int find_attr(const char *p, const char *end, const char *name,
+                     const char **vs_out, const char **ve_out) {
     size_t want = strlen(name);
     while (p < end) {
         const char *ns, *vs, *ve;
@@ -197,22 +197,50 @@ static int get_attr(const char *p, const char *end, const char *name,
             }
         }
         if (nl == want && strncasecmp(ns, name, want) == 0) {
-            size_t n = (size_t)(ve - vs);
-            if (valsz == 0) return 1;
-            if (n >= valsz) n = valsz - 1;
-            memcpy(val, vs, n);
-            val[n] = '\0';
-            decode_attr(val);
-            {   /* trim */
-                char *s = val, *e;
-                while (is_ws(*s)) s++;
-                if (s != val) memmove(val, s, strlen(s) + 1);
-                e = val + strlen(val);
-                while (e > val && is_ws(e[-1])) *--e = '\0';
-            }
+            *vs_out = vs;
+            *ve_out = ve;
             return 1;
         }
     }
+    return 0;
+}
+
+/* Look up attribute `name` in the attribute text [p, end). If present, copy
+ * its value (entity-decoded, trimmed; "" for a bare boolean attribute) into
+ * val and return 1. */
+static int get_attr(const char *p, const char *end, const char *name,
+                    char *val, size_t valsz) {
+    const char *vs, *ve;
+    size_t n;
+    if (!find_attr(p, end, name, &vs, &ve)) return 0;
+    if (valsz == 0) return 1;
+    n = (size_t)(ve - vs);
+    if (n >= valsz) n = valsz - 1;
+    memcpy(val, vs, n);
+    val[n] = '\0';
+    decode_attr(val);
+    {   /* trim */
+        char *s = val, *e;
+        while (is_ws(*s)) s++;
+        if (s != val) memmove(val, s, strlen(s) + 1);
+        e = val + strlen(val);
+        while (e > val && is_ws(e[-1])) *--e = '\0';
+    }
+    return 1;
+}
+
+/* Attribute value of any length, entity-decoded but not trimmed (form
+ * values are sent as written), malloc'd. *out = NULL if absent. Returns -1
+ * on allocation failure, else 0. */
+static int attr_dup(const char *p, const char *end, const char *name, char **out) {
+    const char *vs, *ve;
+    *out = NULL;
+    if (!find_attr(p, end, name, &vs, &ve)) return 0;
+    *out = (char *)malloc((size_t)(ve - vs) + 1);
+    if (!*out) return -1;
+    memcpy(*out, vs, (size_t)(ve - vs));
+    (*out)[ve - vs] = '\0';
+    decode_attr(*out);
     return 0;
 }
 
@@ -349,19 +377,134 @@ static void form_add_pair(char **dst, const char *name, const char *value) {
     free(v);
 }
 
+int pf_form_get_url(const char *action_abs, const char *encoded, char *out, size_t outsz) {
+    size_t base = strcspn(action_abs, "?#");
+    int n;
+    if (outsz == 0) return -1;
+    n = snprintf(out, outsz, "%.*s?%s", (int)base, action_abs, encoded);
+    if (n < 0 || (size_t)n >= outsz) { out[0] = '\0'; return -1; }
+    return 0;
+}
+
 int pf_form_url(const char *action_abs, const PfForm *f, const char *text,
                 char *out, size_t outsz) {
-    size_t base = strcspn(action_abs, "?#"), tl = strlen(text) * 3 + 1, fl = strlen(f->field) * 3 + 1;
-    char *te = (char *)malloc(tl), *fe = (char *)malloc(fl);
-    int n;
-    if (!te || !fe) { free(te); free(fe); return -1; }
-    pf_urlencode(text, te, tl);
-    pf_urlencode(f->field, fe, fl);
-    n = snprintf(out, outsz, "%.*s?%s%s%s=%s", (int)base, action_abs,
-                 f->hidden, f->hidden[0] ? "&" : "", fe, te);
+    size_t tl = strlen(text) * 3 + 1, fl = strlen(f->field) * 3 + 1;
+    char *te = (char *)malloc(tl), *fe = (char *)malloc(fl), *q = NULL;
+    int rc = -1;
+    if (te && fe) {
+        pf_urlencode(text, te, tl);
+        pf_urlencode(f->field, fe, fl);
+        q = (char *)malloc(strlen(f->hidden) + strlen(fe) + strlen(te) + 3);
+        if (q) {
+            sprintf(q, "%s%s%s=%s", f->hidden, f->hidden[0] ? "&" : "", fe, te);
+            rc = pf_form_get_url(action_abs, q, out, outsz);
+        }
+    }
+    if (rc != 0 && outsz) out[0] = '\0';
     free(te);
     free(fe);
-    return (n < 0 || (size_t)n >= outsz) ? -1 : 0;
+    free(q);
+    return rc;
+}
+
+/* Append s URL-encoded at out[*o]; crlf: line breaks (\n, \r, \r\n) become
+ * CRLF, as a textarea's are sent. Returns -1 if it does not fit. */
+static int enc_put(char *out, size_t outsz, size_t *o, const char *s, int crlf) {
+    static const char HEX[] = "0123456789ABCDEF";
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (crlf && (c == '\r' || c == '\n')) {
+            if (*o + 6 >= outsz) return -1;
+            memcpy(out + *o, "%0D%0A", 6);
+            *o += 6;
+            if (c == '\r' && s[1] == '\n') s++;
+        } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                   c == '*' || c == '-' || c == '.' || c == '_' || c == ' ') {
+            if (*o + 1 >= outsz) return -1;
+            out[(*o)++] = c == ' ' ? '+' : (char)c;
+        } else {
+            if (*o + 3 >= outsz) return -1;
+            out[(*o)++] = '%';
+            out[(*o)++] = HEX[c >> 4];
+            out[(*o)++] = HEX[c & 15];
+        }
+    }
+    return 0;
+}
+
+/* Append [&]name[suffix]=value. */
+static int enc_pair(char *out, size_t outsz, size_t *o, const char *name,
+                    const char *suffix, const char *value, int crlf) {
+    if (*o > 0) {
+        if (*o + 1 >= outsz) return -1;
+        out[(*o)++] = '&';
+    }
+    if (enc_put(out, outsz, o, name, 0) || enc_put(out, outsz, o, suffix, 0)) return -1;
+    if (*o + 1 >= outsz) return -1;
+    out[(*o)++] = '=';
+    return enc_put(out, outsz, o, value, crlf);
+}
+
+int pf_form_encode(const PfForm *f, const char *const *values, const int *checked,
+                   int submit_index, char *out, size_t outsz) {
+    size_t k, o = 0;
+    if (outsz == 0) return -1;
+    out[0] = '\0';
+    for (k = 0; k < f->nfields; k++) {
+        const PfField *fl = &f->fields[k];
+        const char *v = fl->value;
+        int st = checked ? checked[k] : fl->checked, r = 0;
+        if (!fl->name[0]) continue;
+        switch (fl->type) {
+        case PF_FIELD_CHECKBOX:
+        case PF_FIELD_RADIO:
+            if (st) r = enc_pair(out, outsz, &o, fl->name, "", v, 0);
+            break;
+        case PF_FIELD_SELECT:
+            if (st >= 0 && (size_t)st < fl->noptions)
+                r = enc_pair(out, outsz, &o, fl->name, "", fl->option_values[st], 0);
+            break;
+        case PF_FIELD_SUBMIT:
+            if ((long)k != (long)submit_index) break;
+            if (fl->image)
+                r = enc_pair(out, outsz, &o, fl->name, ".x", "0", 0) ||
+                    enc_pair(out, outsz, &o, fl->name, ".y", "0", 0) ? -1 : 0;
+            else
+                r = enc_pair(out, outsz, &o, fl->name, "", v, 0);
+            break;
+        case PF_FIELD_HIDDEN:
+            r = enc_pair(out, outsz, &o, fl->name, "", v, 0);
+            break;
+        default:     /* text-like and textarea */
+            if (values && values[k]) v = values[k];
+            r = enc_pair(out, outsz, &o, fl->name, "", v, fl->type == PF_FIELD_TEXTAREA);
+            break;
+        }
+        if (r) { out[0] = '\0'; return -1; }
+    }
+    out[o] = '\0';
+    return 0;
+}
+
+static void form_free(PfForm *f) {
+    size_t k, m;
+    free(f->action);
+    free(f->field);
+    free(f->hidden);
+    free(f->title);
+    for (k = 0; k < f->nfields; k++) {
+        PfField *fl = &f->fields[k];
+        free(fl->name);
+        free(fl->value);
+        free(fl->label);
+        for (m = 0; m < fl->noptions; m++) {
+            free(fl->options[m]);
+            free(fl->option_values[m]);
+        }
+        free(fl->options);
+        free(fl->option_values);
+    }
+    free(f->fields);
 }
 
 #define NOSTART ((size_t)-1)
@@ -401,7 +544,9 @@ typedef struct {
     int      cells_open;               /* open td/th elements */
     size_t   cell_start;               /* output offset where the current cell began */
     Forms   *forms;                    /* NULL in plain mode */
-    int      cur_form;                 /* index of the open GET form, -1 none */
+    int      cur_form;                 /* index of the open form, -1 none */
+    size_t   form_end;                 /* where it ends in the source */
+    int      form_shown;               /* its control has been placed */
     const char *html;                  /* the source, for looking ahead past </a> */
     size_t   html_len;
     size_t   after;                    /* just past the </a> being closed; 0 = unknown */
@@ -569,7 +714,6 @@ static void pop_to(R *r, int d) {
         if (e->f & E_PRE)  r->pre--;
         if (e->f & E_LIST) r->lists--;
         if (!strcmp(e->name, "td") || !strcmp(e->name, "th")) r->cells_open--;
-        if (!strcmp(e->name, "form")) r->cur_form = -1;
         para = in_list(e->name, PARA_EL) ||
                ((e->f & E_LIST) && r->lists == 0);
         if (in_list(e->name, BLOCK_EL)) block(r, para);
@@ -630,6 +774,534 @@ static void utf8_shorten(char *s, size_t max) {
     strcpy(s + n, "...");
 }
 
+/* ---- forms: collecting fields ------------------------------------------ */
+
+/* Lower-cased tag name of the tag at html[i] (== '<') into name. Returns
+ * the index just past the name, where the attributes start. */
+static size_t read_tag_name(const char *html, size_t i, size_t len, char *name,
+                            size_t namesz, int *closing) {
+    size_t ns, k, nl = 0;
+    *closing = (i + 1 < len && html[i + 1] == '/');
+    ns = i + 1 + (size_t)*closing;
+    for (k = ns; k < len; k++) {
+        char ch = html[k];
+        int ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                 (k > ns && ((ch >= '0' && ch <= '9') || ch == '-' || ch == ':'));
+        if (!ok) break;
+        if (nl < namesz - 1) name[nl++] = (char)((ch >= 'A' && ch <= 'Z') ? ch + 32 : ch);
+    }
+    name[nl] = '\0';
+    return k;
+}
+
+/* Index of the '<' of the first </name> at or after from, else len. */
+static size_t find_close(const char *html, size_t from, size_t len, const char *name) {
+    size_t nl = strlen(name), m;
+    for (m = from; m + 2 + nl <= len; m++) {
+        if (html[m] == '<' && html[m + 1] == '/' &&
+            strncasecmp(html + m + 2, name, nl) == 0 &&
+            (m + 2 + nl == len || html[m + 2 + nl] == '>' || is_ws(html[m + 2 + nl])))
+            return m;
+    }
+    return len;
+}
+
+typedef struct {
+    size_t i;          /* the '<' */
+    size_t k;          /* just past the name: the attributes start here */
+    size_t te;         /* the '>' that ends it (len if none) */
+    int    closing;
+    char   name[16];
+} Tag;
+
+/* The next tag starting in [*pos, stop) (stop <= len), skipping comments
+ * and <!...> / <?...>. Sets *pos just past it. Returns 0 if none. */
+static int next_tag(const char *html, size_t len, size_t stop, size_t *pos, Tag *t) {
+    size_t i = *pos;
+    while (i < stop) {
+        const char *lt = (const char *)memchr(html + i, '<', stop - i);
+        if (!lt) break;
+        i = (size_t)(lt - html);
+        if (at(html, i, len, "<!--")) {
+            size_t k;
+            for (k = i + 4; k + 3 <= len; k++)
+                if (html[k] == '-' && html[k + 1] == '-' && html[k + 2] == '>') break;
+            i = (k + 3 <= len) ? k + 3 : len;
+            continue;
+        }
+        if (i + 1 < len && (html[i + 1] == '!' || html[i + 1] == '?')) {
+            i = tag_end(html, i, len) + 1;
+            continue;
+        }
+        t->k = read_tag_name(html, i, len, t->name, sizeof(t->name), &t->closing);
+        if (!t->name[0]) { i++; continue; }
+        t->i = i;
+        t->te = tag_end(html, i, len);
+        *pos = t->te < len ? t->te + 1 : len;
+        return 1;
+    }
+    *pos = stop;
+    return 0;
+}
+
+/* After next_tag returned the open tag of a raw-text element: move *pos
+ * past its close tag. Returns where its content ends. */
+static size_t skip_raw(const char *html, size_t len, const Tag *t, size_t *pos) {
+    size_t m = find_close(html, *pos, len, t->name);
+    *pos = m < len ? tag_end(html, m, len) + 1 : len;
+    if (*pos > len) *pos = len;
+    return m;
+}
+
+#define TX_COLLAPSE 1u   /* collapse and trim whitespace */
+#define TX_RAW      2u   /* markup is text (textarea); entities still decoded */
+
+/* The text of html[s, e): tags dropped (with the content of script, style,
+ * select, textarea...), entities decoded. Shortened to max bytes + "..." on
+ * a character boundary if max > 0. malloc'd; NULL on allocation failure. */
+static char *text_of(const char *html, size_t s, size_t e, unsigned mode, size_t max) {
+    size_t i, n = 0;
+    int sp = 0;
+    char *d;
+    if (e < s) e = s;
+    d = (char *)malloc(e - s + 8);   /* decoding never makes text longer */
+    if (!d) return NULL;
+    for (i = s; i < e; i++) {
+        char tmp[16];
+        size_t tl = 1, q;
+        tmp[0] = html[i];
+        if (html[i] == '<' && !(mode & TX_RAW)) {
+            if (at(html, i, e, "<!--")) {
+                size_t k;
+                for (k = i + 4; k + 3 <= e; k++)
+                    if (html[k] == '-' && html[k + 1] == '-' && html[k + 2] == '>') break;
+                i = (k + 3 <= e) ? k + 2 : e;
+                continue;
+            } else {
+                char name[16];
+                int cl;
+                size_t te;
+                read_tag_name(html, i, e, name, sizeof(name), &cl);
+                if (name[0]) {
+                    te = tag_end(html, i, e);
+                    if (!cl && (in_list(name, RAW_EL) || !strcmp(name, "select"))) {
+                        size_t m = find_close(html, te < e ? te + 1 : e, e, name);
+                        te = m < e ? tag_end(html, m, e) : e;
+                    }
+                    if (!strcmp(name, "br")) sp = 1;
+                    i = te;
+                    continue;
+                }
+            }
+        } else if (html[i] == '&') {
+            Out t;
+            t.buf = tmp; t.j = 0; t.cap = sizeof(tmp); t.nl = 0;
+            i = decode_entity(html, i, e, &t);
+            tl = t.j;
+        }
+        for (q = 0; q < tl; q++) {
+            if ((mode & TX_COLLAPSE) && is_ws(tmp[q])) { sp = 1; continue; }
+            if (sp && n > 0) d[n++] = ' ';
+            sp = 0;
+            d[n++] = tmp[q];
+        }
+    }
+    d[n] = '\0';
+    if (max) utf8_shorten(d, max);
+    return d;
+}
+
+/* malloc'd copy of s shortened to max bytes (+ "..."). */
+static char *dup_short(const char *s, size_t max) {
+    char *d = (char *)malloc(strlen(s) + 4);
+    if (d) { strcpy(d, s); utf8_shorten(d, max); }
+    return d;
+}
+
+static int type_is(const char *type, const char *const *list) {
+    for (; *list; list++) if (strcasecmp(type, *list) == 0) return 1;
+    return 0;
+}
+
+/* The text field types a simple search form may have (the only form kind
+ * PocketFox handled before full forms). */
+static const char *const SEARCH_TYPES[] = { "text", "search", "url", "email", "tel", NULL };
+
+/* Collecting one form's fields. */
+typedef struct {
+    PfForm *f;
+    size_t  cap;                         /* allocated f->fields */
+    int     failed;
+    size_t  nlab;                        /* <label for=id> texts */
+    char   *lab_id[PF_MAX_FIELDS];
+    char   *lab_text[PF_MAX_FIELDS];
+    unsigned char rank[PF_MAX_FIELDS];   /* source of each field's label: lower wins */
+    int     search_idx;                  /* first field of a SEARCH_TYPES type, -1 */
+    int     nsearch;                     /* how many */
+    int     nother;                      /* other user-editable fields */
+    char   *legend;
+    char   *submit_title;
+} Collect;
+
+#define RANK_FIXED  0   /* SUBMIT text: never replaced */
+#define RANK_FOR    1
+#define RANK_WRAP   2
+#define RANK_PLACE  3
+#define RANK_ARIA   4
+#define RANK_NAME   5
+
+static void set_label(Collect *c, size_t idx, const char *text, int rank) {
+    char *d = dupstr(text);
+    if (!d) { c->failed = 1; return; }
+    free(c->f->fields[idx].label);
+    c->f->fields[idx].label = d;
+    c->rank[idx] = (unsigned char)rank;
+}
+
+/* Add a field; value is taken over (may be NULL = ""). Returns its index,
+ * or -1 if the form is full or allocation failed. */
+static int add_field(Collect *c, int type, const char *nm, char *value,
+                     const char *a, const char *ae) {
+    PfForm *f = c->f;
+    PfField *fl;
+    size_t idx, k;
+    char v[2048];
+    if (c->failed || f->nfields >= PF_MAX_FIELDS) { free(value); return -1; }
+    if (f->nfields == c->cap) {
+        size_t nc = c->cap ? c->cap * 2 : 8;
+        PfField *nv = (PfField *)realloc(f->fields, nc * sizeof(PfField));
+        if (!nv) { c->failed = 1; free(value); return -1; }
+        f->fields = nv;
+        c->cap = nc;
+    }
+    idx = f->nfields;
+    fl = &f->fields[idx];
+    memset(fl, 0, sizeof(*fl));
+    fl->type = type;
+    fl->name = dupstr(nm);
+    fl->value = value ? value : dupstr("");
+    if (!fl->name || !fl->value) {
+        free(fl->name); free(fl->value);
+        c->failed = 1;
+        return -1;
+    }
+    f->nfields++;
+    fl->required = get_attr(a, ae, "required", NULL, 0);
+    c->rank[idx] = 255;
+    if (type == PF_FIELD_SUBMIT) return (int)idx;   /* caller labels it */
+    if (get_attr(a, ae, "id", v, sizeof(v)) && v[0])
+        for (k = 0; k < c->nlab; k++)
+            if (!strcmp(c->lab_id[k], v) && c->lab_text[k][0]) {
+                set_label(c, idx, c->lab_text[k], RANK_FOR);
+                break;
+            }
+    if (c->rank[idx] > RANK_PLACE && get_attr(a, ae, "placeholder", v, sizeof(v)) && v[0]) {
+        utf8_shorten(v, 200);
+        set_label(c, idx, v, RANK_PLACE);
+    }
+    if (c->rank[idx] > RANK_ARIA && get_attr(a, ae, "aria-label", v, sizeof(v)) && v[0]) {
+        utf8_shorten(v, 200);
+        set_label(c, idx, v, RANK_ARIA);
+    }
+    if (c->rank[idx] > RANK_NAME) set_label(c, idx, nm, RANK_NAME);
+    return (int)idx;
+}
+
+static int add_option(Collect *c, PfField *fl, char *text, char *value) {
+    char **no, **nv;
+    if (fl->noptions >= PF_MAX_OPTIONS) { free(text); free(value); return 0; }
+    no = (char **)realloc(fl->options, (fl->noptions + 1) * sizeof(char *));
+    if (no) fl->options = no;
+    nv = (char **)realloc(fl->option_values, (fl->noptions + 1) * sizeof(char *));
+    if (nv) fl->option_values = nv;
+    if (!no || !nv) { free(text); free(value); c->failed = 1; return -1; }
+    fl->options[fl->noptions] = text;
+    fl->option_values[fl->noptions] = value;
+    fl->noptions++;
+    return 0;
+}
+
+/* An <input> of the form. */
+static void collect_input(Collect *c, const char *a, const char *ae, int *label_field) {
+    char type[32], nm[256], v[2048];
+    char *val;
+    int idx, t;
+    if (!get_attr(a, ae, "type", type, sizeof(type)) || !type[0]) strcpy(type, "text");
+    if (!strcasecmp(type, "file")) { c->f->unsupported = 1; return; }
+    if (!strcasecmp(type, "reset") || !strcasecmp(type, "button")) return;
+    if (!get_attr(a, ae, "name", nm, sizeof(nm))) nm[0] = '\0';
+    if (attr_dup(a, ae, "value", &val) < 0) { c->failed = 1; return; }
+    if (!strcasecmp(type, "submit") || !strcasecmp(type, "image")) {
+        int image = !strcasecmp(type, "image");
+        const char *lab = "Submit";
+        idx = add_field(c, PF_FIELD_SUBMIT, nm, val, a, ae);
+        if (idx < 0) return;
+        c->f->fields[idx].image = image;
+        if (image) {
+            if (get_attr(a, ae, "alt", v, sizeof(v)) && v[0]) lab = v;
+        } else if (get_attr(a, ae, "value", v, sizeof(v)) && v[0]) {
+            lab = v;
+        }
+        if (lab == v) utf8_shorten(v, 200);
+        set_label(c, (size_t)idx, lab, RANK_FIXED);
+        if (lab == v && !c->submit_title) {
+            c->submit_title = dupstr(v);
+            if (!c->submit_title) c->failed = 1;
+        }
+        return;
+    }
+    if (!nm[0]) { free(val); return; }
+    if (!strcasecmp(type, "hidden")) t = PF_FIELD_HIDDEN;
+    else if (!strcasecmp(type, "checkbox")) t = PF_FIELD_CHECKBOX;
+    else if (!strcasecmp(type, "radio")) t = PF_FIELD_RADIO;
+    else if (!strcasecmp(type, "password")) t = PF_FIELD_PASSWORD;
+    else if (!strcasecmp(type, "email")) t = PF_FIELD_EMAIL;
+    else if (!strcasecmp(type, "search")) t = PF_FIELD_SEARCH;
+    else if (!strcasecmp(type, "number")) t = PF_FIELD_NUMBER;
+    else if (!strcasecmp(type, "url")) t = PF_FIELD_URL;
+    else if (!strcasecmp(type, "tel")) t = PF_FIELD_TEL;
+    else t = PF_FIELD_TEXT;
+    if ((t == PF_FIELD_CHECKBOX || t == PF_FIELD_RADIO) && !val) {
+        val = dupstr("on");
+        if (!val) { c->failed = 1; return; }
+    }
+    idx = add_field(c, t, nm, val, a, ae);
+    if (idx < 0) return;
+    if (t == PF_FIELD_HIDDEN) return;
+    if (type_is(type, SEARCH_TYPES)) {
+        if (c->search_idx < 0) c->search_idx = idx;
+        c->nsearch++;
+    } else {
+        c->nother++;
+    }
+    if (*label_field == -1) *label_field = idx;
+    if ((t == PF_FIELD_CHECKBOX || t == PF_FIELD_RADIO) && get_attr(a, ae, "checked", NULL, 0)) {
+        c->f->fields[idx].checked = 1;
+        if (t == PF_FIELD_RADIO) {   /* one checked radio per group: the last wins */
+            int k;
+            for (k = 0; k < idx; k++)
+                if (c->f->fields[k].type == PF_FIELD_RADIO &&
+                    !strcmp(c->f->fields[k].name, nm)) c->f->fields[k].checked = 0;
+        }
+    }
+}
+
+/* Collect the form whose start tag has attributes [fa, fae) and whose
+ * content starts at s: its fields up to the first </form> (forms do not
+ * nest; a nested <form> tag is ignored, as browsers do). *end_out = where
+ * the form ends (the '<' of </form>, else len). f must be zeroed; on
+ * failure it is left partly filled for form_free. Returns 0, or -1 on
+ * allocation failure. */
+static int form_collect(const char *html, size_t len, size_t s, const char *fa,
+                        const char *fae, PfForm *f, size_t *end_out) {
+    Collect *c;
+    Tag t;
+    size_t pos, end = len, k, label_s = 0;
+    int label_field = -2;            /* -2: no wrapping label open, -1: open, no field yet */
+    int in_select = -1;              /* field index of the open select; -2 skipped one */
+    int fs_depth = 0, fs_disabled = 0;
+    char v[2048];
+    int rc;
+
+    c = (Collect *)calloc(1, sizeof(Collect));
+    if (!c) return -1;
+    c->f = f;
+    c->search_idx = -1;
+
+    if (!get_attr(fa, fae, "action", v, sizeof(v))) v[0] = '\0';
+    f->action = dupstr(v);
+    f->method = PF_FORM_GET;
+    if (get_attr(fa, fae, "method", v, sizeof(v))) {
+        if (!strcasecmp(v, "post")) f->method = PF_FORM_POST;
+        else if (!strcasecmp(v, "dialog")) f->unsupported = 1;
+    }
+    if (get_attr(fa, fae, "enctype", v, sizeof(v)) &&
+        (!strncasecmp(v, "multipart/form-data", 19) || !strncasecmp(v, "text/plain", 10)))
+        f->unsupported = 1;
+    if (!f->action) c->failed = 1;
+
+    /* pass 1: where the form ends, and the <label for=id> texts */
+    pos = s;
+    while (!c->failed && next_tag(html, len, len, &pos, &t)) {
+        const char *a = html + t.k, *ae = html + (t.te < len ? t.te : len);
+        if (t.closing) {
+            if (!strcmp(t.name, "form")) { end = t.i; break; }
+            continue;
+        }
+        if (in_list(t.name, RAW_EL)) { skip_raw(html, len, &t, &pos); continue; }
+        if (!strcmp(t.name, "label") && c->nlab < PF_MAX_FIELDS &&
+            get_attr(a, ae, "for", v, sizeof(v)) && v[0]) {
+            size_t lim = len - pos > 4096 ? pos + 4096 : len;
+            char *id = dupstr(v);
+            char *tx = text_of(html, pos, find_close(html, pos, lim, "label"), TX_COLLAPSE, 200);
+            if (!id || !tx) { free(id); free(tx); c->failed = 1; break; }
+            c->lab_id[c->nlab] = id;
+            c->lab_text[c->nlab++] = tx;
+        }
+    }
+
+    /* pass 2: the fields */
+    pos = s;
+    while (!c->failed && next_tag(html, len, end, &pos, &t)) {
+        const char *a = html + t.k, *ae = html + (t.te < len ? t.te : len);
+        size_t lim = end - pos > 4096 ? pos + 4096 : end;
+        int disabled;
+        if (pos > end) lim = end;
+        if (t.closing) {
+            if (!strcmp(t.name, "label")) {
+                if (label_field >= 0 && c->rank[label_field] > RANK_WRAP) {
+                    char *tx = text_of(html, label_s, t.i, TX_COLLAPSE, 200);
+                    if (!tx) c->failed = 1;
+                    else if (tx[0]) set_label(c, (size_t)label_field, tx, RANK_WRAP);
+                    free(tx);
+                }
+                label_field = -2;
+            } else if (!strcmp(t.name, "select")) {
+                in_select = -1;
+            } else if (!strcmp(t.name, "fieldset") && fs_depth > 0) {
+                if (fs_disabled == fs_depth) fs_disabled = 0;
+                fs_depth--;
+            }
+            continue;
+        }
+        disabled = fs_disabled || get_attr(a, ae, "disabled", NULL, 0);
+        if (!strcmp(t.name, "textarea")) {
+            size_t cs = pos, m = skip_raw(html, len, &t, &pos);
+            char nm[256];
+            if (m > end) m = end;
+            if (cs < m && html[cs] == '\r') cs++;     /* one leading line break is markup */
+            if (cs < m && html[cs] == '\n') cs++;
+            if (!disabled && get_attr(a, ae, "name", nm, sizeof(nm)) && nm[0]) {
+                char *tx = text_of(html, cs, m, TX_RAW, 0);
+                int idx;
+                if (!tx) { c->failed = 1; break; }
+                idx = add_field(c, PF_FIELD_TEXTAREA, nm, tx, a, ae);
+                if (idx >= 0) {
+                    c->nother++;
+                    if (label_field == -1) label_field = idx;
+                }
+            }
+            continue;
+        }
+        if (in_list(t.name, RAW_EL)) { skip_raw(html, len, &t, &pos); continue; }
+        if (!strcmp(t.name, "fieldset")) {
+            fs_depth++;
+            if (!fs_disabled && get_attr(a, ae, "disabled", NULL, 0)) fs_disabled = fs_depth;
+        } else if (!strcmp(t.name, "legend")) {
+            if (!c->legend) {
+                c->legend = text_of(html, pos, find_close(html, pos, lim, "legend"), TX_COLLAPSE, 60);
+                if (!c->legend) c->failed = 1;
+            }
+        } else if (!strcmp(t.name, "label")) {
+            label_s = pos;
+            label_field = get_attr(a, ae, "for", v, sizeof(v)) && v[0] ? -2 : -1;
+        } else if (!strcmp(t.name, "input")) {
+            if (!disabled) collect_input(c, a, ae, &label_field);
+        } else if (!strcmp(t.name, "select")) {
+            char nm[256];
+            in_select = -2;
+            if (!disabled && get_attr(a, ae, "name", nm, sizeof(nm)) && nm[0]) {
+                int idx = add_field(c, PF_FIELD_SELECT, nm, NULL, a, ae);
+                if (idx >= 0) {
+                    in_select = idx;
+                    c->nother++;
+                    if (label_field == -1) label_field = idx;
+                }
+            }
+        } else if (!strcmp(t.name, "option") && in_select >= 0) {
+            /* its text runs to the next option / optgroup / select tag */
+            size_t p2 = pos, te = lim;
+            Tag u;
+            char *tx, *val;
+            while (next_tag(html, len, lim, &p2, &u))
+                if (!strcmp(u.name, "option") || !strcmp(u.name, "optgroup") ||
+                    !strcmp(u.name, "select")) { te = u.i; break; }
+            if (get_attr(a, ae, "disabled", NULL, 0)) continue;
+            tx = text_of(html, pos, te, TX_COLLAPSE, 200);
+            if (!tx) { c->failed = 1; break; }
+            if (!tx[0] && get_attr(a, ae, "label", v, sizeof(v)) && v[0]) {
+                free(tx);
+                utf8_shorten(v, 200);
+                tx = dupstr(v);
+                if (!tx) { c->failed = 1; break; }
+            }
+            if (attr_dup(a, ae, "value", &val) < 0) { free(tx); c->failed = 1; break; }
+            if (!val) {
+                val = dupstr(tx);
+                if (!val) { free(tx); c->failed = 1; break; }
+            }
+            {
+                PfField *sel = &f->fields[in_select];
+                size_t before = sel->noptions;
+                if (add_option(c, sel, tx, val) < 0) break;
+                if (sel->noptions > before && get_attr(a, ae, "selected", NULL, 0))
+                    sel->checked = (int)before;     /* the last selected wins */
+            }
+        } else if (!strcmp(t.name, "button")) {
+            char nm[256];
+            char *val, *tx;
+            int idx;
+            if (get_attr(a, ae, "type", v, sizeof(v)) &&
+                (!strcasecmp(v, "reset") || !strcasecmp(v, "button"))) continue;
+            if (disabled) continue;
+            if (!get_attr(a, ae, "name", nm, sizeof(nm))) nm[0] = '\0';
+            if (attr_dup(a, ae, "value", &val) < 0) { c->failed = 1; break; }
+            tx = text_of(html, pos, find_close(html, pos, lim, "button"), TX_COLLAPSE, 200);
+            if (!tx) { free(val); c->failed = 1; break; }
+            if (!tx[0] && val && val[0]) {
+                free(tx);
+                tx = dup_short(val, 200);
+                if (!tx) { free(val); c->failed = 1; break; }
+            }
+            idx = add_field(c, PF_FIELD_SUBMIT, nm, val, a, ae);
+            if (idx >= 0) set_label(c, (size_t)idx, tx[0] ? tx : "Submit", RANK_FIXED);
+            if (tx[0] && !c->submit_title) {
+                c->submit_title = tx;
+                tx = NULL;
+            }
+            free(tx);
+        }
+    }
+    *end_out = end;
+
+    /* what the old one-text-field search form path needs */
+    if (!c->failed) {
+        f->field = dupstr(c->search_idx >= 0 ? f->fields[c->search_idx].name : "");
+        f->hidden = dupstr("");
+        if (!f->field || !f->hidden) c->failed = 1;
+    }
+    for (k = 0; !c->failed && k < f->nfields; k++) {
+        PfField *fl = &f->fields[k];
+        if (fl->type == PF_FIELD_HIDDEN ||
+            ((fl->type == PF_FIELD_CHECKBOX || fl->type == PF_FIELD_RADIO) && fl->checked))
+            form_add_pair(&f->hidden, fl->name, fl->value);
+        if (fl->type == PF_FIELD_SELECT && fl->noptions > 0) {
+            char *d = dupstr(fl->option_values[fl->checked]);
+            if (!d) { c->failed = 1; break; }
+            free(fl->value);
+            fl->value = d;
+        }
+    }
+    f->simple = !f->unsupported && f->method == PF_FORM_GET &&
+                c->nsearch == 1 && c->nother == 0;
+    if (!c->failed) {
+        char *ti;
+        if (c->legend && c->legend[0]) ti = c->legend;
+        else if (get_attr(fa, fae, "aria-label", v, sizeof(v)) && v[0]) ti = v;
+        else if (c->submit_title) ti = c->submit_title;
+        else ti = "Form";
+        f->title = dup_short(ti, 60);
+        if (!f->title) c->failed = 1;
+    }
+
+    rc = c->failed ? -1 : 0;
+    for (k = 0; k < c->nlab; k++) { free(c->lab_id[k]); free(c->lab_text[k]); }
+    free(c->legend);
+    free(c->submit_title);
+    free(c);
+    return rc;
+}
+
 /* A clickable control (form or image) at the current position. */
 static void emit_control(R *r, const char *label, const char *href) {
     size_t st;
@@ -638,6 +1310,48 @@ static void emit_control(R *r, const char *label, const char *href) {
     st = r->o.j;
     text_str(r, label);
     if (r->o.j > st) links_add(r->links, st, r->o.j, href);
+}
+
+/* A form control tag (input, textarea, select, button) in the main pass:
+ * place the open form's control at the first one that is shown. */
+static void form_control(R *r, const char *name, const char *a, const char *ae) {
+    PfForm *f;
+    char type[32], v[2048], label[300], href[48];
+    size_t k;
+    int any = 0;
+    if (!r->forms || r->cur_form < 0 || r->form_shown) return;
+    f = &r->forms->v[r->cur_form];
+    type[0] = '\0';
+    if (!strcmp(name, "input") && (!get_attr(a, ae, "type", type, sizeof(type)) || !type[0]))
+        strcpy(type, "text");
+    snprintf(href, sizeof(href), "%s%d", PF_HREF_FORM, r->cur_form);
+    if (f->simple) {
+        /* as before full forms: "[placeholder ...]" at its one text field */
+        if (strcmp(name, "input") || !type_is(type, SEARCH_TYPES) ||
+            !get_attr(a, ae, "name", v, sizeof(v)) || !v[0] ||
+            get_attr(a, ae, "disabled", NULL, 0)) return;
+        r->form_shown = 1;
+        if (!((get_attr(a, ae, "placeholder", v, sizeof(v)) && v[0]) ||
+              (get_attr(a, ae, "aria-label", v, sizeof(v)) && v[0]) ||
+              (get_attr(a, ae, "title", v, sizeof(v)) && v[0])))
+            strcpy(v, "Search");
+        utf8_shorten(v, 57);
+        snprintf(label, sizeof(label), "[%.70s ...]", v);
+        emit_control(r, label, href);
+        return;
+    }
+    for (k = 0; k < f->nfields && !any; k++) if (f->fields[k].type != PF_FIELD_HIDDEN) any = 1;
+    if (!any && !f->unsupported) return;                 /* hidden fields only */
+    if (!strcasecmp(type, "hidden")) return;
+    if (!visible(r) || r->link_open || attr_hidden(a, ae)) return;
+    r->form_shown = 1;
+    if (f->unsupported) {
+        snprintf(label, sizeof(label), "[Form: %s (can't be sent)]", f->title);
+        text_str(r, label);
+    } else {
+        snprintf(label, sizeof(label), "[Form: %s]", f->title);
+        emit_control(r, label, href);
+    }
 }
 
 /* Pick the image URL to offer: srcset's smallest candidate at least 400 px
@@ -730,58 +1444,26 @@ static void open_tag(R *r, const char *name, const char *a, const char *ae, int 
         }
         return;
     }
-    if (strcmp(name, "form") == 0 && r->forms) {
-        int is_get = !get_attr(a, ae, "method", v, sizeof(v)) || !strcasecmp(v, "get") || !v[0];
-        r->cur_form = -1;
-        if (is_get && !r->forms->failed) {
-            Forms *F = r->forms;
-            if (F->n == F->cap) {
-                size_t nc = F->cap ? F->cap * 2 : 4;
-                PfForm *nv = (PfForm *)realloc(F->v, nc * sizeof(PfForm));
-                if (!nv) { F->failed = 1; goto form_done; }
-                F->v = nv;
-                F->cap = nc;
-            }
-            if (!get_attr(a, ae, "action", v, sizeof(v))) v[0] = '\0';
-            F->v[F->n].action = dupstr(v);
-            F->v[F->n].field = NULL;
-            F->v[F->n].hidden = dupstr("");
-            if (!F->v[F->n].action || !F->v[F->n].hidden) {
-                free(F->v[F->n].action); free(F->v[F->n].hidden);
-                F->failed = 1;
-                goto form_done;
-            }
-            r->cur_form = (int)F->n++;
+    if (strcmp(name, "form") == 0 && r->forms && r->cur_form < 0 &&
+        !r->forms->failed && r->forms->n < PF_MAX_FORMS) {
+        /* a <form> inside an open form is ignored, as browsers do */
+        Forms *F = r->forms;
+        size_t start = (size_t)(ae - r->html) + (ae < r->html + r->html_len ? 1 : 0);
+        if (F->n == F->cap) {
+            size_t nc = F->cap ? F->cap * 2 : 4;
+            PfForm *nv = (PfForm *)realloc(F->v, nc * sizeof(PfForm));
+            if (!nv) { F->failed = 1; return; }
+            F->v = nv;
+            F->cap = nc;
         }
+        memset(&F->v[F->n], 0, sizeof(PfForm));
+        if (form_collect(r->html, r->html_len, start, a, ae, &F->v[F->n], &r->form_end) < 0)
+            F->failed = 1;
+        r->cur_form = (int)F->n++;      /* counted even if partial: freed with the page */
+        r->form_shown = 0;
     }
-form_done:
-    if (strcmp(name, "input") == 0 && r->forms && r->cur_form >= 0) {
-        PfForm *f = &r->forms->v[r->cur_form];
-        char type[32], nm[256];
-        if (!get_attr(a, ae, "type", type, sizeof(type)) || !type[0]) strcpy(type, "text");
-        if (get_attr(a, ae, "name", nm, sizeof(nm)) && nm[0]) {
-            if (!strcasecmp(type, "hidden") ||
-                ((!strcasecmp(type, "checkbox") || !strcasecmp(type, "radio")) &&
-                 get_attr(a, ae, "checked", NULL, 0))) {
-                if (!get_attr(a, ae, "value", v, sizeof(v)))
-                    strcpy(v, strcasecmp(type, "hidden") ? "on" : "");
-                form_add_pair(&f->hidden, nm, v);
-            } else if (!f->field && (!strcasecmp(type, "text") || !strcasecmp(type, "search") ||
-                                     !strcasecmp(type, "url") || !strcasecmp(type, "email") ||
-                                     !strcasecmp(type, "tel"))) {
-                char label[300], href[48];
-                f->field = dupstr(nm);
-                if (!((get_attr(a, ae, "placeholder", v, sizeof(v)) && v[0]) ||
-                      (get_attr(a, ae, "aria-label", v, sizeof(v)) && v[0]) ||
-                      (get_attr(a, ae, "title", v, sizeof(v)) && v[0])))
-                    strcpy(v, "Search");
-                utf8_shorten(v, 57);
-                snprintf(label, sizeof(label), "[%.70s ...]", v);
-                snprintf(href, sizeof(href), "%s%d", PF_HREF_FORM, r->cur_form);
-                if (f->field) emit_control(r, label, href);
-            }
-        }
-    }
+    if (!strcmp(name, "input") || !strcmp(name, "select") || !strcmp(name, "button"))
+        form_control(r, name, a, ae);
     if (strcmp(name, "body") == 0) {   /* body content ends an unclosed <head> */
         int d = find_open(r, "head");
         if (d >= 0) pop_to(r, d);
@@ -921,8 +1603,9 @@ static char *render(const char *html, size_t html_len, Links *links, Spans *span
             size_t ns, k, e;
             int closing;
             char name[16];
-            size_t nl = 0;
+            size_t nl;
 
+            if (r->cur_form >= 0 && i >= r->form_end) r->cur_form = -1;  /* past </form> */
             if (at(html, i, html_len, "<!--")) {
                 for (k = i + 4; k + 3 <= html_len; k++)
                     if (html[k] == '-' && html[k + 1] == '-' && html[k + 2] == '>') break;
@@ -934,16 +1617,9 @@ static char *render(const char *html, size_t html_len, Links *links, Spans *span
                 i = e;
                 continue;
             }
-            closing = (i + 1 < html_len && html[i + 1] == '/');
+            k = read_tag_name(html, i, html_len, name, sizeof(name), &closing);
             ns = i + 1 + (size_t)closing;
-            for (k = ns; k < html_len; k++) {
-                char ch = html[k];
-                int ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                         (k > ns && ((ch >= '0' && ch <= '9') || ch == '-' || ch == ':'));
-                if (!ok) break;
-                if (nl < sizeof(name) - 1) name[nl++] = (char)((ch >= 'A' && ch <= 'Z') ? ch + 32 : ch);
-            }
-            name[nl] = '\0';
+            nl = strlen(name);
             if (nl == 0) {          /* not a tag: a literal '<' */
                 text_byte(r, '<');
                 continue;
@@ -956,14 +1632,10 @@ static char *render(const char *html, size_t html_len, Links *links, Spans *span
             } else if (in_list(name, RAW_EL)) {
                 /* skip to the matching close tag */
                 size_t m;
-                for (m = (e < html_len ? e + 1 : html_len); m + 2 + nl <= html_len; m++) {
-                    if (html[m] == '<' && html[m + 1] == '/' &&
-                        strncasecmp(html + m + 2, name, nl) == 0 &&
-                        (m + 2 + nl == html_len || html[m + 2 + nl] == '>' ||
-                         is_ws(html[m + 2 + nl])))
-                        break;
-                }
-                if (m + 2 + nl > html_len) { i = html_len; continue; }
+                if (!strcmp(name, "textarea"))
+                    form_control(r, name, html + k, html + (e < html_len ? e : html_len));
+                m = find_close(html, e < html_len ? e + 1 : html_len, html_len, name);
+                if (m >= html_len) { i = html_len; continue; }
                 e = tag_end(html, m, html_len);
             } else {
                 const char *ae = html + (e < html_len ? e : html_len);
@@ -1013,15 +1685,6 @@ PfPage *pf_render_page_opts(const char *html, size_t html_len, unsigned opts) {
     page->nspans = S.n;
     page->forms = F.v;
     page->nforms = F.n;
-    {   /* a form whose text field never came is not usable: give it "" so
-         * the struct is complete; its link was never emitted */
-        size_t k;
-        for (k = 0; k < page->nforms; k++)
-            if (!page->forms[k].field) {
-                page->forms[k].field = dupstr("");
-                if (!page->forms[k].field) F.failed = 1;
-            }
-    }
     if (!page->text || L.failed || S.failed || F.failed) {
         pf_page_free(page);
         return NULL;
@@ -1047,11 +1710,7 @@ void pf_page_free(PfPage *page) {
     for (k = 0; k < page->nlinks; k++) free(page->links[k].href);
     free(page->links);
     free(page->spans);
-    for (k = 0; k < page->nforms; k++) {
-        free(page->forms[k].action);
-        free(page->forms[k].field);
-        free(page->forms[k].hidden);
-    }
+    for (k = 0; k < page->nforms; k++) form_free(&page->forms[k]);
     free(page->forms);
     free(page->text);
     free(page);

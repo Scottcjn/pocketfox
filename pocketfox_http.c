@@ -9,8 +9,14 @@
  *   - Keep-alive: one idle connection is reused for the next request to
  *     the same server, skipping the TCP and TLS handshakes entirely
  *   - Stop: a cancel flag checked at least once a second
+ *   - POST (form submission) and streaming downloads to a file
  *   - gethostbyname DNS (Tiger-compatible, no getaddrinfo)
- * One fetch runs at a time (a lock serializes callers on any thread).
+ * One page fetch runs at a time (g_fetch_lock serializes callers on any
+ * thread; it also guards the kept-alive connection). Downloads run beside
+ * page fetches on their own connections, without that lock. Shared state
+ * and its guard: g_idle (g_fetch_lock), gethostbyname (g_dns_lock), the
+ * cookie jar (g_cookie_lock); the cancel flag and PF_FETCH_* flags travel
+ * with each request.
  *
  * Build: gcc -std=c99 -O2 -c pocketfox_http.c   (link with -lz)
  */
@@ -23,6 +29,8 @@
 #include <strings.h>    /* strncasecmp */
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -145,31 +153,38 @@ typedef struct {
     int           port;
     time_t        idle_since;
     int           served;        /* responses read on this connection */
+    volatile const int *cancel;  /* Stop flag of the request using it */
     unsigned char buf[16384];
     size_t        bpos, blen;
 } Connection;
 
 static Connection          *g_idle = NULL;     /* the one kept-alive connection */
-static volatile const int  *g_cancel = NULL;   /* the running fetch's Stop flag */
-static unsigned             g_flags = 0;       /* PF_FETCH_* of the running fetch */
 static pthread_mutex_t      g_fetch_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t      g_dns_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t      g_cookie_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static int stop_requested(void) { return g_cancel && *g_cancel; }
+static int stop_requested(volatile const int *cancel) { return cancel && *cancel; }
 
 static int plain_connect(const char *hostname, int port) {
-    /* Tiger-safe DNS: gethostbyname (not reentrant, but fetches are
-     * serialized by g_fetch_lock) */
-    struct hostent *he = gethostbyname(hostname);
+    struct hostent *he;
     struct sockaddr_in addr;
     struct timeval tv;
-    int fd;
-    if (!he || he->h_addrtype != AF_INET || he->h_length != 4) return -1;
+    int fd, found = 0;
+    memset(&addr, 0, sizeof(addr));
+    /* Tiger-safe DNS: gethostbyname returns static storage, so copy the
+     * address out under g_dns_lock (a download may resolve meanwhile). */
+    pthread_mutex_lock(&g_dns_lock);
+    he = gethostbyname(hostname);
+    if (he && he->h_addrtype == AF_INET && he->h_length == 4) {
+        memcpy(&addr.sin_addr, he->h_addr_list[0], 4);
+        found = 1;
+    }
+    pthread_mutex_unlock(&g_dns_lock);
+    if (!found) return -1;
     fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-    memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    memcpy(&addr.sin_addr, he->h_addr_list[0], 4);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         close(fd);
         return -1;
@@ -187,18 +202,20 @@ static int plain_connect(const char *hostname, int port) {
     return fd;
 }
 
-static Connection *conn_open(const char *host, int port, int use_ssl, char *err, size_t errsz) {
+static Connection *conn_open(const char *host, int port, int use_ssl, volatile const int *cancel,
+                             char *err, size_t errsz) {
     Connection *c = (Connection *)calloc(1, sizeof(Connection));
     if (!c) { snprintf(err, errsz, "Out of memory"); return NULL; }
     c->is_ssl = use_ssl;
     c->fd = -1;
     c->port = port;
+    c->cancel = cancel;
     snprintf(c->host, sizeof(c->host), "%s", host);
     if (use_ssl) {
         c->ssl = pocketfox_ssl_new();
         if (!c->ssl) { free(c); snprintf(err, errsz, "Out of memory"); return NULL; }
         pocketfox_ssl_set_nonblocking_reads(c->ssl, 1);
-        pocketfox_ssl_set_cancel(c->ssl, g_cancel);
+        pocketfox_ssl_set_cancel(c->ssl, cancel);
         if (pocketfox_ssl_connect(c->ssl, host, port) != 0) {
             snprintf(err, errsz, "%s", pocketfox_ssl_error(c->ssl));
             pocketfox_ssl_free(c->ssl);
@@ -261,7 +278,7 @@ static int conn_fill(Connection *c, char *err, size_t errsz) {
     c->bpos = c->blen = 0;
     for (;;) {
         int n;
-        if (stop_requested()) { snprintf(err, errsz, "Stopped"); return -1; }
+        if (stop_requested(c->cancel)) { snprintf(err, errsz, "Stopped"); return -1; }
         n = conn_read_raw(c, c->buf, sizeof(c->buf));
         if (n > 0) { c->blen = (size_t)n; return 1; }
         if (n == 0) return 0;
@@ -278,13 +295,50 @@ static int conn_fill(Connection *c, char *err, size_t errsz) {
  * Growable buffer with a hard cap
  * ============================================ */
 
+/* Download target: body bytes go to a file instead of memory. */
+typedef struct {
+    int                fd;
+    int                werr;      /* errno of a failed write */
+    unsigned long long got;
+    long long          total;     /* Content-Length, -1 unknown */
+    PfProgressFn       progress;
+    void              *ctx;
+    struct timeval     last;      /* last progress call */
+} FileSink;
+
 typedef struct {
     char  *p;
     size_t n, cap, max;
     int    over;          /* hit max: the rest was dropped */
+    FileSink *file;       /* non-NULL: write to the file, no cap */
 } Buf;
 
+static void sink_progress(FileSink *f, int force) {
+    struct timeval now;
+    long ms;
+    if (!f->progress) return;
+    gettimeofday(&now, NULL);
+    ms = (long)(now.tv_sec - f->last.tv_sec) * 1000 + (long)(now.tv_usec - f->last.tv_usec) / 1000;
+    if (!force && ms >= 0 && ms < 100) return;    /* at most ~10 calls a second */
+    f->last = now;
+    f->progress(f->ctx, f->got, f->total);
+}
+
+static int sink_write(FileSink *f, const char *data, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(f->fd, data, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { f->werr = n < 0 ? errno : EIO; return -1; }
+        data += n;
+        len -= (size_t)n;
+        f->got += (unsigned long long)n;
+    }
+    sink_progress(f, 0);
+    return 0;
+}
+
 static int buf_add(Buf *b, const void *data, size_t len) {
+    if (b->file) return sink_write(b->file, (const char *)data, len);
     if (b->over) return 0;
     if (len > b->max - b->n) {     /* keep what fits, then stop */
         len = b->max - b->n;
@@ -328,9 +382,17 @@ static int read_line(Connection *c, char *line, size_t maxlen, char *err, size_t
     }
 }
 
-/* Append exactly len body bytes (len == (size_t)-1: until end of stream). */
-static int read_body(Connection *c, Buf *b, size_t len, char *err, size_t errsz) {
-    int until_eof = (len == (size_t)-1);
+#define PF_UNTIL_EOF ((unsigned long long)-1)
+
+/* "Out of memory", or why the download file could not be written. */
+static void add_error(const Buf *b, char *err, size_t errsz) {
+    if (b->file) snprintf(err, errsz, "Could not write the file: %s", strerror(b->file->werr));
+    else snprintf(err, errsz, "Out of memory");
+}
+
+/* Append exactly len body bytes (len == PF_UNTIL_EOF: until end of stream). */
+static int read_body(Connection *c, Buf *b, unsigned long long len, char *err, size_t errsz) {
+    int until_eof = (len == PF_UNTIL_EOF);
     while (until_eof || len > 0) {
         size_t avail, take;
         if (c->bpos == c->blen) {
@@ -343,8 +405,8 @@ static int read_body(Connection *c, Buf *b, size_t len, char *err, size_t errsz)
             }
         }
         avail = c->blen - c->bpos;
-        take = (!until_eof && len < avail) ? len : avail;
-        if (buf_add(b, c->buf + c->bpos, take) != 0) { snprintf(err, errsz, "Out of memory"); return -1; }
+        take = (!until_eof && len < (unsigned long long)avail) ? (size_t)len : avail;
+        if (buf_add(b, c->buf + c->bpos, take) != 0) { add_error(b, err, errsz); return -1; }
         c->bpos += take;
         if (!until_eof) len -= take;
         if (b->over) return 0;     /* cap reached; caller marks it truncated */
@@ -352,11 +414,15 @@ static int read_body(Connection *c, Buf *b, size_t len, char *err, size_t errsz)
     return 0;
 }
 
+/* Largest chunk accepted when saving to a file (1 TB). */
+#define PF_MAX_FILE_CHUNK ((unsigned long long)1 << 40)
+
 /* Chunked transfer coding (RFC 9112 section 7.1). */
 static int read_chunked(Connection *c, Buf *b, char *err, size_t errsz) {
     char line[1024];
+    unsigned long long max = b->file ? PF_MAX_FILE_CHUNK : PF_MAX_BODY;
     for (;;) {
-        unsigned long size = 0;
+        unsigned long long size = 0;
         const char *p;
         int digits = 0;
         if (read_line(c, line, sizeof(line), err, errsz) != 1) {
@@ -369,8 +435,8 @@ static int read_chunked(Connection *c, Buf *b, char *err, size_t errsz) {
             else if (*p >= 'a' && *p <= 'f') v = *p - 'a' + 10;
             else if (*p >= 'A' && *p <= 'F') v = *p - 'A' + 10;
             else break;
-            if (size > (PF_MAX_BODY >> 4)) { snprintf(err, errsz, "Chunk too large"); return -1; }
-            size = size * 16 + (unsigned long)v;
+            if (size > (max >> 4)) { snprintf(err, errsz, "Chunk too large"); return -1; }
+            size = size * 16 + (unsigned long long)v;
             digits++;
         }
         if (!digits || (*p && *p != ';' && *p != ' ' && *p != '\t')) {
@@ -387,7 +453,7 @@ static int read_chunked(Connection *c, Buf *b, char *err, size_t errsz) {
             } while (line[0] != '\0');
             return 0;
         }
-        if (read_body(c, b, (size_t)size, err, errsz) != 0) return -1;
+        if (read_body(c, b, size, err, errsz) != 0) return -1;
         if (b->over) return 0;
         if (read_line(c, line, sizeof(line), err, errsz) != 1 || line[0] != '\0') {
             if (!err[0]) snprintf(err, errsz, "Malformed chunk ending");
@@ -748,14 +814,176 @@ int pf_url_bar(const char *typed, char *out, size_t outsz) {
 }
 
 /* ============================================
+ * Page or download: content types and file names
+ * ============================================ */
+
+int pf_is_displayable(const char *ct) {
+    static const char *const types[] = {
+        "application/xhtml+xml", "application/xml", "application/json"
+    };
+    size_t n, k;
+    if (!ct) return 1;
+    while (*ct == ' ' || *ct == '\t') ct++;
+    n = strcspn(ct, "; \t\r\n");
+    if (n == 0) return 1;              /* no type: usually HTML */
+    if (n >= 5 && strncasecmp(ct, "text/", 5) == 0) return 1;
+    for (k = 0; k < sizeof(types) / sizeof(types[0]); k++)
+        if (strlen(types[k]) == n && strncasecmp(ct, types[k], n) == 0) return 1;
+    return 0;
+}
+
+/* Percent-decode n bytes of src into out (%00 becomes '_'). */
+static void pct_decode(const char *src, size_t n, char *out, size_t outsz) {
+    size_t i = 0, o = 0;
+    while (i < n && o + 1 < outsz) {
+        char c = src[i++];
+        if (c == '%' && i + 1 < n && hexval(src[i]) >= 0 && hexval(src[i + 1]) >= 0) {
+            c = (char)(hexval(src[i]) * 16 + hexval(src[i + 1]));
+            if (c == '\0') c = '_';
+            i += 2;
+        }
+        out[o++] = c;
+    }
+    out[o] = '\0';
+}
+
+static void latin1_to_utf8(const char *in, char *out, size_t outsz) {
+    size_t o = 0;
+    for (; *in; in++) {
+        unsigned char c = (unsigned char)*in;
+        if (c < 0x80) {
+            if (o + 1 >= outsz) break;
+            out[o++] = (char)c;
+        } else {
+            if (o + 2 >= outsz) break;
+            out[o++] = (char)(0xC0 | (c >> 6));
+            out[o++] = (char)(0x80 | (c & 0x3F));
+        }
+    }
+    out[o] = '\0';
+}
+
+/* Value of parameter name in a Content-Disposition value (quoted-string
+ * or token). 1 found, 0 not. */
+static int disposition_param(const char *v, const char *name, char *out, size_t outsz) {
+    size_t nl = strlen(name);
+    const char *p = v + strcspn(v, ";");      /* skip the disposition type */
+    while (*p == ';') {
+        const char *k;
+        size_t kl, o = 0;
+        int match;
+        p++;
+        while (*p == ' ' || *p == '\t') p++;
+        k = p;
+        while (*p && *p != '=' && *p != ';') p++;
+        kl = (size_t)(p - k);
+        while (kl && (k[kl - 1] == ' ' || k[kl - 1] == '\t')) kl--;
+        if (*p != '=') continue;
+        match = kl == nl && strncasecmp(k, name, nl) == 0;
+        p++;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '"') {
+            p++;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) p++;
+                if (match && o + 1 < outsz) out[o++] = *p;
+                p++;
+            }
+            if (*p == '"') p++;
+            while (*p && *p != ';') p++;
+        } else {
+            while (*p && *p != ';') {
+                if (match && o + 1 < outsz) out[o++] = *p;
+                p++;
+            }
+            while (o && (out[o - 1] == ' ' || out[o - 1] == '\t')) o--;
+        }
+        if (match) { out[o] = '\0'; return 1; }
+    }
+    return 0;
+}
+
+int pf_download_filename(const char *headers, const char *url, char *out, size_t outsz) {
+    char val[2048], raw[1024], name[1024];
+    const char *v, *base;
+    size_t i, o;
+    int got = 0;
+
+    if (!out || outsz == 0) return -1;
+    raw[0] = '\0';
+    v = headers ? find_header(headers, "Content-Disposition") : NULL;
+    if (v) {
+        extract_header_value(v, val, sizeof(val));
+        /* filename*=charset'lang'percent-encoded (RFC 8187) wins */
+        if (disposition_param(val, "filename*", raw, sizeof(raw))) {
+            char *q1 = strchr(raw, '\''), *q2 = q1 ? strchr(q1 + 1, '\'') : NULL;
+            if (q2) {
+                int latin1 = (q1 - raw == 10 && strncasecmp(raw, "iso-8859-1", 10) == 0);
+                pct_decode(q2 + 1, strlen(q2 + 1), name, sizeof(name));
+                if (latin1) latin1_to_utf8(name, raw, sizeof(raw));
+                else snprintf(raw, sizeof(raw), "%s", name);
+                got = raw[0] != '\0';
+            }
+        }
+        if (!got && disposition_param(val, "filename", raw, sizeof(raw))) got = raw[0] != '\0';
+    }
+    if (!got && url) {
+        /* last path segment, without query or fragment */
+        const char *p = url, *end, *seg;
+        size_t sl = scheme_len(url);
+        if (sl && strncmp(url + sl, "://", 3) == 0) {
+            p = url + sl + 3;
+            p += strcspn(p, "/?#");
+        }
+        end = p + strcspn(p, "?#");
+        seg = end;
+        while (seg > p && seg[-1] != '/') seg--;
+        pct_decode(seg, (size_t)(end - seg), raw, sizeof(raw));
+        got = raw[0] != '\0';
+    }
+    if (!got) strcpy(raw, "download");
+
+    /* Sanitize: no directories, control characters, ':' or leading dots. */
+    base = raw;
+    for (i = 0; raw[i]; i++)
+        if (raw[i] == '/' || raw[i] == '\\') base = raw + i + 1;
+    while (*base == '.' || *base == ' ') base++;
+    o = 0;
+    for (i = 0; base[i] && o + 1 < sizeof(name); i++) {
+        unsigned char c = (unsigned char)base[i];
+        name[o++] = (c < 0x20 || c == 0x7f || c == ':') ? '_' : (char)c;
+    }
+    while (o && name[o - 1] == ' ') o--;
+    name[o] = '\0';
+    if (o == 0) { strcpy(name, "download"); o = 8; }
+
+    if (o < outsz) {
+        memcpy(out, name, o + 1);
+    } else {
+        /* Too long: cut the stem, keep a short extension, and don't split
+         * a UTF-8 character. */
+        size_t max = outsz - 1, el = 0, keep;
+        const char *dot = strrchr(name, '.');
+        if (dot && dot != name) el = strlen(dot);
+        if (el > 16 || el >= max) el = 0;
+        keep = max - el;                /* >= 1: never just ".ext" */
+        while (keep > 1 && ((unsigned char)name[keep] & 0xC0) == 0x80) keep--;
+        memcpy(out, name, keep);
+        memcpy(out + keep, name + o - el, el);
+        out[keep + el] = '\0';
+    }
+    return 0;
+}
+
+/* ============================================
  * Main HTTP Fetch
  * ============================================ */
 
 /* Every Set-Cookie line (find_header only finds the first). */
-static void store_cookies(const char *headers, const PfURL *u, const char *cpath) {
+static void store_cookies(const char *headers, const PfURL *u, const char *cpath, unsigned flags) {
     const char *p = headers;
     time_t now = time(NULL);
-    if (g_flags & PF_FETCH_NO_COOKIES) return;
+    if (flags & PF_FETCH_NO_COOKIES) return;
     while (*p) {
         const char *eol = strchr(p, '\n');
         size_t len = eol ? (size_t)(eol - p) : strlen(p);
@@ -766,7 +994,9 @@ static void store_cookies(const char *headers, const PfURL *u, const char *cpath
                 while (*s == ' ' || *s == '\t') s++;
                 memcpy(v, s, len - (size_t)(s - p));
                 v[len - (size_t)(s - p)] = '\0';
+                pthread_mutex_lock(&g_cookie_lock);
                 pf_cookies_set(u->host, cpath, strcmp(u->scheme, "https") == 0, v, now);
+                pthread_mutex_unlock(&g_cookie_lock);
                 free(v);
             }
         }
@@ -775,18 +1005,195 @@ static void store_cookies(const char *headers, const PfURL *u, const char *cpath
     }
 }
 
+/* Download state, shared by http_download and exchange. */
+#define DL_GO        0
+#define DL_RESTART   1     /* discard the .part and start over */
+#define DL_COMPLETE  2     /* 416: the .part already holds the whole file */
+typedef struct {
+    int                fd;          /* "<path>.part", opened O_APPEND */
+    const char        *meta;        /* "<path>.part.meta" */
+    const char        *url;         /* URL of the current request */
+    unsigned long long from;        /* bytes already in .part: Range start */
+    char               etag[256];   /* validators from .meta */
+    char               lastmod[128];
+    long long          saved_total; /* from .meta, -1 unknown */
+    PfProgressFn       progress;
+    void              *ctx;
+    int                action;      /* DL_* */
+    int                resumed, restarted, disk_error;
+    long long          total;
+    unsigned long long got;         /* bytes in .part */
+} Dl;
+
+/* One request: a GET, or a POST with a body; for downloads (dl) a 2xx
+ * body is written to the .part file instead of memory. */
+typedef struct {
+    const char  *method;      /* "GET" or "POST" */
+    const char  *ctype;       /* POST: Content-Type */
+    const char  *body;        /* POST: body */
+    size_t       body_len;
+    volatile const int *cancel;
+    unsigned     flags;       /* PF_FETCH_* */
+    Dl          *dl;          /* download, or NULL */
+} Req;
+
+static int is_redirect(int status) {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+}
+
+/* Content-Disposition: attachment (the server wants it saved, not shown). */
+static int is_attachment(const char *headers) {
+    const char *v = find_header(headers, "Content-Disposition");
+    return v && strncasecmp(v, "attachment", 10) == 0 &&
+           (v[10] == '\0' || v[10] == ';' || v[10] == ' ' || v[10] == '\t' ||
+            v[10] == '\r' || v[10] == '\n');
+}
+
+/* Content-Range: "bytes a-b/T", "bytes a-b/ *" or "bytes * /T" (no spaces
+ * around '/'). *start is (unsigned long long)-1 for "*", *total -1 if unknown.
+ * Returns 1 if parsed. */
+static int parse_content_range(const char *headers, unsigned long long *start, long long *total) {
+    const char *v = find_header(headers, "Content-Range");
+    char val[128], *p, *end;
+    if (!v) return 0;
+    extract_header_value(v, val, sizeof(val));
+    if (strncasecmp(val, "bytes", 5) != 0) return 0;
+    p = val + 5;
+    while (*p == ' ' || *p == '=') p++;
+    if (*p == '*') {
+        *start = (unsigned long long)-1;
+        p++;
+    } else {
+        *start = strtoull(p, &end, 10);
+        if (end == p || *end != '-') return 0;
+        p = end + 1;
+        strtoull(p, &end, 10);
+        if (end == p) return 0;
+        p = end;
+    }
+    if (*p != '/') return 0;
+    p++;
+    if (*p == '*') { *total = -1; return 1; }
+    *total = (long long)strtoull(p, &end, 10);
+    return end != p;
+}
+
+/* Write .meta (URL, ETag, Last-Modified, total) via a temp file + rename. */
+static int write_meta(const Dl *dl) {
+    char tmp[4200];
+    FILE *f;
+    int ok, fd;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", dl->meta);
+    fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) return -1;
+    f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(tmp); return -1; }
+    fprintf(f, "%s\n%s\n%s\n%lld\n", dl->url ? dl->url : "", dl->etag, dl->lastmod, dl->total);
+    ok = !ferror(f);
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, dl->meta) != 0) { unlink(tmp); return -1; }
+    return 0;
+}
+
+/* Header value without CR/LF, "" if absent. */
+static void header_copy(const char *headers, const char *name, char *out, size_t outsz) {
+    const char *v = find_header(headers, name);
+    out[0] = '\0';
+    if (v) extract_header_value(v, out, outsz);
+}
+
+/* Decide what to do with a download's final response, once its headers
+ * are in. DL_GO with *write 1: stream the body into .part; *write 0: read
+ * the body into memory (an error status). Otherwise stop (dl->action). */
+static int dl_decide(Dl *dl, int status, const char *headers, int has_len,
+                     unsigned long long clen, int *write, char *err, size_t errsz) {
+    unsigned long long start;
+    long long total;
+    *write = 0;
+    if (status == 206) {
+        if (!parse_content_range(headers, &start, &total) || start != dl->from) {
+            dl->action = DL_RESTART;          /* never splice mismatched bytes */
+            return 0;
+        }
+        if (dl->from > 0) {
+            if (total >= 0 && dl->saved_total >= 0 && total != dl->saved_total) {
+                dl->action = DL_RESTART;
+                return 0;
+            }
+            /* No validator was sent: only the total can vouch for the file. */
+            if (!dl->etag[0] && !dl->lastmod[0] && (dl->saved_total < 0 || total != dl->saved_total)) {
+                dl->action = DL_RESTART;
+                return 0;
+            }
+            dl->resumed = 1;
+        }
+        dl->total = total >= 0 ? total : dl->saved_total;
+        dl->got = dl->from;
+        if (dl->from == 0) {
+            header_copy(headers, "ETag", dl->etag, sizeof(dl->etag));
+            header_copy(headers, "Last-Modified", dl->lastmod, sizeof(dl->lastmod));
+            if (write_meta(dl) != 0) goto meta_fail;
+        }
+        *write = 1;
+        return 0;
+    }
+    if (status == 416) {
+        if (dl->from > 0 && dl->saved_total >= 0 && (unsigned long long)dl->saved_total == dl->from &&
+            (!parse_content_range(headers, &start, &total) || total < 0 || total == dl->saved_total)) {
+            dl->action = DL_COMPLETE;
+            dl->total = dl->saved_total;
+            dl->got = dl->from;
+        } else {
+            dl->action = DL_RESTART;
+        }
+        return 0;
+    }
+    if (status >= 200 && status < 300) {
+        if (dl->from > 0) {          /* Range ignored, or the file changed */
+            if (ftruncate(dl->fd, 0) != 0) {
+                dl->disk_error = 1;
+                snprintf(err, errsz, "Could not write the file: %s", strerror(errno));
+                return -1;
+            }
+            dl->from = 0;
+            dl->restarted = 1;
+        }
+        dl->total = has_len ? (long long)clen : -1;
+        dl->got = 0;
+        header_copy(headers, "ETag", dl->etag, sizeof(dl->etag));
+        header_copy(headers, "Last-Modified", dl->lastmod, sizeof(dl->lastmod));
+        if (write_meta(dl) != 0) goto meta_fail;
+        *write = 1;
+    }
+    return 0;
+
+meta_fail:
+    dl->disk_error = 1;
+    snprintf(err, errsz, "Could not write %s: %s", dl->meta, strerror(errno));
+    return -1;
+}
+
 /* Send the request and read the response on c. Returns 0 if a response was
  * read (resp filled, *reusable says whether c can serve another request),
  * 1 if c turned out to be dead before any response byte (a kept-alive
- * connection the server had closed: retry on a new one), -1 on error. */
-static int exchange(Connection *c, const PfURL *u, HttpResponse *resp, int *reusable) {
-    char request[12288], hostport[300], line[8192], cookies[8192], cpath[2048];
+ * connection the server had closed: retry on a new one; GET only), -1 on
+ * error. */
+static int exchange(Connection *c, const PfURL *u, const Req *rq, HttpResponse *resp, int *reusable) {
+    char request[12288], hostport[300], line[8192], cookies[8192], cpath[2048], extra[1024];
     Buf head, body;
-    int status = 0, chunked, has_len, minor = 1, got_any = 0;
-    size_t clen = 0;
+    FileSink sink;
+    Dl *dl = rq->dl;
+    int status = 0, chunked, has_len, minor = 1, got_any = 0, final, to_file = 0;
+    int get = strcmp(rq->method, "GET") == 0;
+    int may_retry = get && c->served > 0;   /* never resend a POST */
+    unsigned long long clen = 0;
     const char *v;
+    char *msg;
+    size_t hlen;
+    int werr;
 
     *reusable = 0;
+    memset(&sink, 0, sizeof(sink));
     if ((strcmp(u->scheme, "https") == 0 && u->port == 443) ||
         (strcmp(u->scheme, "http") == 0 && u->port == 80))
         snprintf(hostport, sizeof(hostport), "%s", u->host);
@@ -796,32 +1203,69 @@ static int exchange(Connection *c, const PfURL *u, HttpResponse *resp, int *reus
     snprintf(cpath, sizeof(cpath), "%s", u->path);
     cpath[strcspn(cpath, "?")] = '\0';
     cookies[0] = '\0';
-    if (!(g_flags & PF_FETCH_NO_COOKIES))
+    if (!(rq->flags & PF_FETCH_NO_COOKIES)) {
+        pthread_mutex_lock(&g_cookie_lock);
         pf_cookies_header(u->host, cpath, strcmp(u->scheme, "https") == 0, time(NULL),
                           cookies, sizeof(cookies));
+        pthread_mutex_unlock(&g_cookie_lock);
+    }
+    extra[0] = '\0';
+    if (!get) {
+        const char *ct = (rq->ctype && rq->ctype[0]) ? rq->ctype : "application/x-www-form-urlencoded";
+        if (strpbrk(ct, "\r\n") ||
+            snprintf(extra, sizeof(extra), "Content-Type: %s\r\nContent-Length: %lu\r\n",
+                     ct, (unsigned long)rq->body_len) >= (int)sizeof(extra)) {
+            snprintf(resp->error, sizeof(resp->error), "Bad Content-Type for the form");
+            return -1;
+        }
+    } else if (dl && dl->from > 0) {
+        /* Resume. If-Range: a strong ETag, else Last-Modified; the server
+         * sends the whole file (200) if it changed. */
+        const char *ir = (dl->etag[0] && strncmp(dl->etag, "W/", 2) != 0) ? dl->etag
+                         : dl->lastmod[0] ? dl->lastmod : NULL;
+        snprintf(extra, sizeof(extra), "Range: bytes=%llu-\r\n%s%s%s", dl->from,
+                 ir ? "If-Range: " : "", ir ? ir : "", ir ? "\r\n" : "");
+    }
     /* gzip/deflate: pages arrive 3-10x smaller, so there is that much less
      * to receive and decrypt; zlib inflates far faster than a G4 decrypts.
      * Images: ask for formats Mac OS X 10.4/10.5 can decode, so servers
-     * that would send WebP or AVIF send JPEG/PNG/GIF instead. */
+     * that would send WebP or AVIF send JPEG/PNG/GIF instead.
+     * Downloads: identity, so the file is saved as the server has it. */
     if (snprintf(request, sizeof(request),
-                 "GET %s HTTP/1.1\r\n"
+                 "%s %s HTTP/1.1\r\n"
                  "Host: %s\r\n"
                  "User-Agent: PocketFox/3.0 (Macintosh; PPC Mac OS X)\r\n"
                  "Accept: %s\r\n"
-                 "Accept-Encoding: gzip, deflate\r\n"
+                 "Accept-Encoding: %s\r\n"
                  "Accept-Language: en\r\n"
                  "%s%s%s"
+                 "%s"
                  "Connection: keep-alive\r\n\r\n",
-                 u->path, hostport,
-                 (g_flags & PF_FETCH_IMAGE) ? "image/jpeg, image/png, image/gif;q=0.9"
+                 rq->method, u->path, hostport,
+                 dl ? "*/*"
+                 : (rq->flags & PF_FETCH_IMAGE) ? "image/jpeg, image/png, image/gif;q=0.9"
                      : "text/html, application/xhtml+xml, text/plain;q=0.9, */*;q=0.5",
-                 cookies[0] ? "Cookie: " : "", cookies, cookies[0] ? "\r\n" : "")
+                 dl ? "identity" : "gzip, deflate",
+                 cookies[0] ? "Cookie: " : "", cookies, cookies[0] ? "\r\n" : "",
+                 extra)
             >= (int)sizeof(request)) {
         snprintf(resp->error, sizeof(resp->error), "URL too long");
         return -1;
     }
-    if (conn_write_all(c, request, strlen(request)) != 0) {
-        if (c->served > 0) return 1;
+    /* Head and body in one write: two small writes would wait on Nagle. */
+    hlen = strlen(request);
+    msg = request;
+    if (!get && rq->body_len > 0) {
+        msg = (char *)malloc(hlen + rq->body_len);
+        if (!msg) { snprintf(resp->error, sizeof(resp->error), "Out of memory"); return -1; }
+        memcpy(msg, request, hlen);
+        memcpy(msg + hlen, rq->body, rq->body_len);
+        hlen += rq->body_len;
+    }
+    werr = conn_write_all(c, msg, hlen);
+    if (msg != request) free(msg);
+    if (werr != 0) {
+        if (may_retry) return 1;
         snprintf(resp->error, sizeof(resp->error), "Could not send the request");
         return -1;
     }
@@ -833,7 +1277,7 @@ static int exchange(Connection *c, const PfURL *u, HttpResponse *resp, int *reus
         int r = read_line(c, line, sizeof(line), resp->error, sizeof(resp->error));
         if (r != 1) {
             free(head.p);
-            if (!got_any && c->served > 0 && !stop_requested()) { resp->error[0] = '\0'; return 1; }
+            if (!got_any && may_retry && !stop_requested(rq->cancel)) { resp->error[0] = '\0'; return 1; }
             if (!resp->error[0]) snprintf(resp->error, sizeof(resp->error),
                                           got_any ? "Connection closed inside the headers"
                                                   : "Empty response from server");
@@ -864,9 +1308,20 @@ static int exchange(Connection *c, const PfURL *u, HttpResponse *resp, int *reus
     resp->headers = head.p ? head.p : (char *)calloc(1, 1);
     resp->status_code = status;
     if (!resp->headers) { snprintf(resp->error, sizeof(resp->error), "Out of memory"); return -1; }
-    store_cookies(resp->headers, u, cpath);
+    store_cookies(resp->headers, u, cpath, rq->flags);
     v = find_header(resp->headers, "Content-Type");
     if (v) extract_header_value(v, resp->content_type, sizeof(resp->content_type));
+    final = !is_redirect(status) || !find_header(resp->headers, "Location");
+
+    /* Not a page: leave the body unread; the connection goes with it
+     * (*reusable stays 0). */
+    if ((rq->flags & PF_FETCH_PAGE) && final && status != 204 && status != 304 &&
+        (!pf_is_displayable(resp->content_type) || is_attachment(resp->headers))) {
+        resp->not_page = 1;
+        resp->body = (char *)calloc(1, 1);
+        if (!resp->body) { snprintf(resp->error, sizeof(resp->error), "Out of memory"); return -1; }
+        return 0;
+    }
 
     /* Body framing (RFC 9112 section 6.3) */
     memset(&body, 0, sizeof(body));
@@ -876,10 +1331,29 @@ static int exchange(Connection *c, const PfURL *u, HttpResponse *resp, int *reus
     has_len = 0;
     if (v && !chunked) {
         char num[32], *end;
-        unsigned long n;
+        unsigned long long n;
         extract_header_value(v, num, sizeof(num));
-        n = strtoul(num, &end, 10);
-        if (end != num) { has_len = 1; clen = (size_t)n; }
+        n = strtoull(num, &end, 10);
+        if (end != num) { has_len = 1; clen = n; }
+    }
+    if (dl && final) {
+        if (dl_decide(dl, status, resp->headers, has_len, clen, &to_file,
+                      resp->error, sizeof(resp->error)) != 0)
+            return -1;
+        if (dl->action != DL_GO) {          /* body unread; connection closed */
+            resp->body = (char *)calloc(1, 1);
+            if (!resp->body) { snprintf(resp->error, sizeof(resp->error), "Out of memory"); return -1; }
+            return 0;
+        }
+        if (to_file) {
+            sink.fd = dl->fd;
+            sink.got = dl->got;
+            sink.total = dl->total;
+            sink.progress = dl->progress;
+            sink.ctx = dl->ctx;
+            body.file = &sink;
+            sink_progress(&sink, 1);
+        }
     }
     if (status == 204 || status == 304) {
         /* no body */
@@ -888,7 +1362,7 @@ static int exchange(Connection *c, const PfURL *u, HttpResponse *resp, int *reus
     } else if (has_len) {
         if (read_body(c, &body, clen, resp->error, sizeof(resp->error)) != 0) goto fail;
     } else {
-        if (read_body(c, &body, (size_t)-1, resp->error, sizeof(resp->error)) != 0) goto fail;
+        if (read_body(c, &body, PF_UNTIL_EOF, resp->error, sizeof(resp->error)) != 0) goto fail;
         has_len = -1;    /* close-delimited: the connection is used up */
     }
     resp->wire_len = body.n;
@@ -897,20 +1371,26 @@ static int exchange(Connection *c, const PfURL *u, HttpResponse *resp, int *reus
     *reusable = !body.over && has_len != -1 && minor >= 1 &&
                 !header_has_token(resp->headers, "Connection", "close");
 
-    v = find_header(resp->headers, "Content-Encoding");
-    if (v) {
-        char enc[64];
-        extract_header_value(v, enc, sizeof(enc));
-        if (strncasecmp(enc, "gzip", 4) == 0 || strncasecmp(enc, "x-gzip", 6) == 0 ||
-            strncasecmp(enc, "deflate", 7) == 0) {
-            if (decode_content(resp, &body, enc) != 0) {   /* error set; empty body */
+    if (to_file) {
+        /* Saved as sent: no Content-Encoding decoding. */
+        dl->got = sink.got;
+        sink_progress(&sink, 1);
+    } else {
+        v = find_header(resp->headers, "Content-Encoding");
+        if (v) {
+            char enc[64];
+            extract_header_value(v, enc, sizeof(enc));
+            if (strncasecmp(enc, "gzip", 4) == 0 || strncasecmp(enc, "x-gzip", 6) == 0 ||
+                strncasecmp(enc, "deflate", 7) == 0) {
+                if (decode_content(resp, &body, enc) != 0) {   /* error set; empty body */
+                    free(body.p);
+                    memset(&body, 0, sizeof(body));
+                }
+            } else if (strcasecmp(enc, "identity") != 0) {
+                snprintf(resp->error, sizeof(resp->error), "Unsupported Content-Encoding: %s", enc);
                 free(body.p);
                 memset(&body, 0, sizeof(body));
             }
-        } else if (strcasecmp(enc, "identity") != 0) {
-            snprintf(resp->error, sizeof(resp->error), "Unsupported Content-Encoding: %s", enc);
-            free(body.p);
-            memset(&body, 0, sizeof(body));
         }
     }
     if (!body.p) body.p = (char *)calloc(1, 1);
@@ -920,14 +1400,21 @@ static int exchange(Connection *c, const PfURL *u, HttpResponse *resp, int *reus
     return 0;
 
 fail:
+    if (to_file) {
+        dl->got = sink.got;
+        if (sink.werr) dl->disk_error = 1;
+    }
     free(body.p);
     return -1;
 }
 
-static HttpResponse *http_fetch_single(const char *url) {
+/* One request to url. Page fetches (caller holds g_fetch_lock) may use and
+ * refill the kept-alive connection; downloads never touch it. */
+static HttpResponse *http_fetch_single(const char *url, const Req *rq) {
     HttpResponse *resp = (HttpResponse *)calloc(1, sizeof(HttpResponse));
     PfURL parsed;
     int use_ssl, attempt;
+    int get = strcmp(rq->method, "GET") == 0;
     if (!resp) return NULL;
     strncpy(resp->final_url, url, sizeof(resp->final_url) - 1);
 
@@ -936,17 +1423,21 @@ static HttpResponse *http_fetch_single(const char *url) {
         resp->status_code = -1;
         return resp;
     }
+    if (rq->dl) rq->dl->url = url;
     use_ssl = (strcmp(parsed.scheme, "https") == 0);
-    fprintf(stderr, "[PocketFox] %s %s:%d%s\n",
+    fprintf(stderr, "[PocketFox] %s%s %s:%d%s\n", rq->dl ? "Download " : get ? "" : "POST ",
             use_ssl ? "HTTPS" : "HTTP", parsed.host, parsed.port, parsed.path);
 
     for (attempt = 0; attempt < 2; attempt++) {
         Connection *c = NULL;
         int reusable = 0, r;
 
-        /* Reuse the kept-alive connection if it is to this server and fresh. */
-        if (g_idle) {
-            if (g_idle->is_ssl == use_ssl && g_idle->port == parsed.port &&
+        /* Reuse the kept-alive connection if it is to this server and fresh.
+         * A POST always takes a new connection: the server may already have
+         * closed an idle one, and a POST that may have arrived is not sent
+         * again. */
+        if (!rq->dl && g_idle) {     /* downloads never touch g_idle */
+            if (get && g_idle->is_ssl == use_ssl && g_idle->port == parsed.port &&
                 strcasecmp(g_idle->host, parsed.host) == 0 &&
                 time(NULL) - g_idle->idle_since < PF_KEEPALIVE_S && attempt == 0) {
                 c = g_idle;
@@ -958,27 +1449,29 @@ static HttpResponse *http_fetch_single(const char *url) {
         }
         if (!c) {
             resp->reused = 0;
-            c = conn_open(parsed.host, parsed.port, use_ssl, resp->error, sizeof(resp->error));
+            c = conn_open(parsed.host, parsed.port, use_ssl, rq->cancel, resp->error, sizeof(resp->error));
             if (!c) {
-                if (stop_requested()) snprintf(resp->error, sizeof(resp->error), "Stopped");
+                if (stop_requested(rq->cancel)) snprintf(resp->error, sizeof(resp->error), "Stopped");
                 resp->status_code = -1;
                 return resp;
             }
         }
+        c->cancel = rq->cancel;
         if (c->is_ssl) {
-            pocketfox_ssl_set_cancel(c->ssl, g_cancel);
+            pocketfox_ssl_set_cancel(c->ssl, rq->cancel);
             if (!resp->reused) resp->tls_resumed = pocketfox_ssl_resumed(c->ssl);
         }
 
-        r = exchange(c, &parsed, resp, &reusable);
+        r = exchange(c, &parsed, rq, resp, &reusable);
         if (r == 1) {              /* stale kept-alive connection: once more, fresh */
             conn_close(c);
             free(resp->headers);
             resp->headers = NULL;
             continue;
         }
-        if (r == 0 && reusable) {
+        if (r == 0 && reusable && !rq->dl) {
             if (c->is_ssl) pocketfox_ssl_set_cancel(c->ssl, NULL);
+            c->cancel = NULL;
             c->idle_since = time(NULL);
             c->bpos = c->blen = 0;
             g_idle = c;
@@ -987,7 +1480,7 @@ static HttpResponse *http_fetch_single(const char *url) {
         }
         if (r < 0) {
             resp->status_code = -1;
-            if (stop_requested()) snprintf(resp->error, sizeof(resp->error), "Stopped");
+            if (stop_requested(rq->cancel)) snprintf(resp->error, sizeof(resp->error), "Stopped");
         }
         return resp;
     }
@@ -1000,21 +1493,20 @@ static HttpResponse *http_fetch_single(const char *url) {
  * Public API: Fetch with redirect following
  * ============================================ */
 
-static HttpResponse *fetch_locked(const char *url, int max_redirects) {
+static HttpResponse *fetch_redirects(const char *url, int max_redirects, const Req *first) {
     char current_url[2048];
     int redirects = 0;
+    Req rq = *first;
     snprintf(current_url, sizeof(current_url), "%s", url);
 
     while (1) {
-        HttpResponse *resp = http_fetch_single(current_url);
+        HttpResponse *resp = http_fetch_single(current_url, &rq);
         if (!resp) return NULL;
 
         resp->redirect_count = redirects;
 
         /* Check for redirect */
-        if (resp->status_code >= 301 && resp->status_code <= 308 &&
-            resp->status_code != 304 && resp->status_code != 305 &&
-            resp->status_code != 306 && resp->headers) {
+        if (is_redirect(resp->status_code) && resp->headers) {
             const char *loc;
             char location[2048], resolved[2048];
 
@@ -1037,6 +1529,14 @@ static HttpResponse *fetch_locked(const char *url, int max_redirects) {
                 return resp;
             }
             fprintf(stderr, "[PocketFox] Redirect %d -> %s\n", resp->status_code, resolved);
+            /* After a POST, 301/302/303 load the target with a GET, as
+             * browsers do; 307/308 repeat the POST. */
+            if (resp->status_code != 307 && resp->status_code != 308) {
+                rq.method = "GET";
+                rq.ctype = NULL;
+                rq.body = NULL;
+                rq.body_len = 0;
+            }
             http_response_free(resp);
             snprintf(current_url, sizeof(current_url), "%s", resolved);
             redirects++;
@@ -1044,21 +1544,31 @@ static HttpResponse *fetch_locked(const char *url, int max_redirects) {
         }
 
         snprintf(resp->final_url, sizeof(resp->final_url), "%s", current_url);
+        if (rq.dl) rq.dl->url = NULL;       /* pointed into current_url */
         return resp;
     }
 }
 
-HttpResponse *http_fetch_opts(const char *url, int max_redirects,
-                              volatile const int *cancel, unsigned flags) {
+static HttpResponse *fetch_locked(const char *url, int max_redirects, const Req *rq) {
     HttpResponse *resp;
     pthread_mutex_lock(&g_fetch_lock);
-    g_cancel = cancel;
-    g_flags = flags;
-    resp = fetch_locked(url, max_redirects);
-    g_cancel = NULL;
-    g_flags = 0;
+    resp = fetch_redirects(url, max_redirects, rq);
     pthread_mutex_unlock(&g_fetch_lock);
     return resp;
+}
+
+static void req_get(Req *rq, volatile const int *cancel, unsigned flags) {
+    memset(rq, 0, sizeof(*rq));
+    rq->method = "GET";
+    rq->cancel = cancel;
+    rq->flags = flags;
+}
+
+HttpResponse *http_fetch_opts(const char *url, int max_redirects,
+                              volatile const int *cancel, unsigned flags) {
+    Req rq;
+    req_get(&rq, cancel, flags);
+    return fetch_locked(url, max_redirects, &rq);
 }
 
 HttpResponse *http_fetch_cancellable(const char *url, int max_redirects,
@@ -1068,6 +1578,199 @@ HttpResponse *http_fetch_cancellable(const char *url, int max_redirects,
 
 HttpResponse *http_fetch(const char *url, int max_redirects) {
     return http_fetch_cancellable(url, max_redirects, NULL);
+}
+
+HttpResponse *http_post(const char *url, int max_redirects,
+                        volatile const int *cancel, unsigned flags,
+                        const char *content_type, const char *body, size_t body_len) {
+    Req rq;
+    req_get(&rq, cancel, flags);
+    rq.method = "POST";
+    rq.ctype = content_type;
+    rq.body = body;
+    rq.body_len = body ? body_len : 0;
+    return fetch_locked(url, max_redirects, &rq);
+}
+
+/* ============================================
+ * Downloads (resumable)
+ * ============================================ */
+
+/* A response carrying only an error (body "", status -1). */
+static HttpResponse *error_response(const char *url, const char *msg) {
+    HttpResponse *r = (HttpResponse *)calloc(1, sizeof(HttpResponse));
+    if (!r) return NULL;
+    snprintf(r->final_url, sizeof(r->final_url), "%s", url ? url : "");
+    snprintf(r->error, sizeof(r->error), "%s", msg);
+    r->status_code = -1;
+    r->download_total = -1;
+    r->body = (char *)calloc(1, 1);
+    return r;
+}
+
+/* Read .meta: URL (skipped), ETag, Last-Modified, total. 1 ok, 0 missing
+ * or malformed. */
+static int read_meta(const char *meta, char *etag, size_t esz, char *lastmod, size_t lsz,
+                     long long *total) {
+    char line[4200];
+    FILE *f = fopen(meta, "r");
+    int i, ok = 1;
+    if (!f) return 0;
+    for (i = 0; i < 4 && ok; i++) {
+        size_t n;
+        if (!fgets(line, sizeof(line), f)) { ok = 0; break; }
+        n = strlen(line);
+        if (n == 0 || line[n - 1] != '\n') { ok = 0; break; }
+        line[n - 1] = '\0';
+        if (i == 1 && etag) snprintf(etag, esz, "%s", line);
+        if (i == 2 && lastmod) snprintf(lastmod, lsz, "%s", line);
+        if (i == 3) {
+            char *end;
+            long long t = strtoll(line, &end, 10);
+            if (end == line || *end) ok = 0;
+            else if (total) *total = t;
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+int pf_download_partial(const char *path, unsigned long long *have, long long *total) {
+    char part[4096], meta[4200];
+    struct stat st;
+    long long t = -1;
+    if (!path || snprintf(part, sizeof(part), "%s.part", path) >= (int)sizeof(part)) return 0;
+    snprintf(meta, sizeof(meta), "%s.meta", part);
+    if (stat(part, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return 0;
+    if (!read_meta(meta, NULL, 0, NULL, 0, &t)) return 0;
+    if (have) *have = (unsigned long long)st.st_size;
+    if (total) *total = t;
+    return 1;
+}
+
+HttpResponse *http_download(const char *url, const char *path, int max_redirects,
+                            volatile const int *cancel, unsigned dl_flags,
+                            PfProgressFn progress, void *ctx) {
+    HttpResponse *resp = NULL;
+    char part[4096], meta[4200], msg[600];
+    struct stat st;
+    Req rq;
+    Dl dl;
+    int attempt, restarted = 0;
+
+    if (!url || !path || !path[0]) return error_response(url, "No file to save to");
+    if (snprintf(part, sizeof(part), "%s.part", path) >= (int)sizeof(part))
+        return error_response(url, "File name too long");
+    snprintf(meta, sizeof(meta), "%s.meta", part);
+    if (lstat(path, &st) == 0) {
+        snprintf(msg, sizeof(msg), "%.500s already exists", path);
+        return error_response(url, msg);
+    }
+    if (dl_flags & PF_DL_DISCARD) {
+        unlink(part);
+        unlink(meta);
+    }
+
+    memset(&dl, 0, sizeof(dl));
+    dl.meta = meta;
+    dl.saved_total = -1;
+    dl.total = -1;
+    dl.progress = progress;
+    dl.ctx = ctx;
+    if ((dl_flags & PF_DL_RESUME) && lstat(part, &st) == 0) {
+        if (!S_ISREG(st.st_mode)) {
+            snprintf(msg, sizeof(msg), "%.500s is not a file", part);
+            return error_response(url, msg);
+        }
+        dl.fd = open(part, O_WRONLY | O_APPEND);
+        if (dl.fd >= 0 && read_meta(meta, dl.etag, sizeof(dl.etag), dl.lastmod, sizeof(dl.lastmod),
+                                    &dl.saved_total) && st.st_size > 0) {
+            dl.from = (unsigned long long)st.st_size;
+        } else if (dl.fd >= 0 && ftruncate(dl.fd, 0) != 0) {   /* nothing to trust: over */
+            close(dl.fd);
+            dl.fd = -1;
+        }
+    } else {
+        dl.fd = open(part, O_CREAT | O_EXCL | O_WRONLY | O_APPEND, 0644);
+        if (dl.fd < 0 && errno == EEXIST) {
+            snprintf(msg, sizeof(msg), "%.400s exists (resume or discard it)", part);
+            return error_response(url, msg);
+        }
+    }
+    if (dl.fd < 0) {
+        snprintf(msg, sizeof(msg), "Could not open %.400s: %s", part, strerror(errno));
+        return error_response(url, msg);
+    }
+
+    /* No g_fetch_lock: a download has its own connection, so page fetches
+     * go on meanwhile. At most one restart (DL_RESTART). */
+    req_get(&rq, cancel, 0);
+    rq.dl = &dl;
+    for (attempt = 0; attempt < 2; attempt++) {
+        dl.action = DL_GO;
+        resp = fetch_redirects(url, max_redirects, &rq);
+        if (!resp || dl.action != DL_RESTART) break;
+        if (attempt == 1) {
+            snprintf(resp->error, sizeof(resp->error), "The server's ranges do not match the file");
+            break;
+        }
+        http_response_free(resp);
+        resp = NULL;
+        if (ftruncate(dl.fd, 0) != 0) {
+            resp = error_response(url, "Could not write the file");
+            dl.disk_error = 1;
+            break;
+        }
+        unlink(meta);
+        dl.from = 0;
+        dl.saved_total = -1;
+        dl.etag[0] = dl.lastmod[0] = '\0';
+        restarted = 1;
+    }
+
+    if (close(dl.fd) != 0 && resp && !resp->error[0]) {
+        snprintf(resp->error, sizeof(resp->error), "Could not write the file: %s", strerror(errno));
+        dl.disk_error = 1;
+    }
+    if (!resp) {
+        unlink(part);
+        unlink(meta);
+        return NULL;
+    }
+    if (!resp->body) resp->body = (char *)calloc(1, 1);
+    resp->download_bytes = dl.got;
+    resp->download_total = dl.total;
+    resp->resumed = dl.resumed && !dl.restarted;
+    resp->restarted = dl.restarted || restarted;
+    if (dl.action == DL_COMPLETE && !resp->error[0])
+        resp->status_code = 200;     /* the 416 confirmed the .part is the whole file */
+    if (!resp->error[0] &&
+        (resp->status_code < 200 || resp->status_code > 299))
+        snprintf(resp->error, sizeof(resp->error), "The server answered %d", resp->status_code);
+    if (!resp->error[0] && dl.total >= 0 && dl.got != (unsigned long long)dl.total)
+        snprintf(resp->error, sizeof(resp->error), "The file is incomplete");
+    if (!resp->error[0]) {
+        /* link() refuses to replace an existing file; rename() is the
+         * fallback for volumes without hard links. */
+        if (link(part, path) == 0) {
+            unlink(part);
+            unlink(meta);
+        } else if (errno == EEXIST || lstat(path, &st) == 0) {
+            snprintf(resp->error, sizeof(resp->error), "%.400s already exists", path);
+        } else if (rename(part, path) != 0) {
+            snprintf(resp->error, sizeof(resp->error), "Could not save %.400s: %s", path, strerror(errno));
+        } else {
+            unlink(meta);
+        }
+        if (!resp->error[0]) return resp;
+    }
+    /* Failed. Keep a .part with bytes in it (resumable) unless the disk
+     * failed; drop an empty one. */
+    if (dl.disk_error || stat(part, &st) != 0 || st.st_size == 0) {
+        unlink(part);
+        unlink(meta);
+    }
+    return resp;
 }
 
 void http_close_idle(void) {
