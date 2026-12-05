@@ -7,6 +7,7 @@
 #include "pocketfox_render.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>    /* snprintf */
 #include <strings.h>  /* strncasecmp */
 
 /* ---- bounded input matching ------------------------------------------ */
@@ -78,6 +79,14 @@ static const struct { const char *name; const char *text; } NAMED[] = {
     { "&apos;", "'" },   { "&mdash;", "--" }, { "&ndash;", "-" },
     { "&hellip;", "..." }, { "&copy;", "(c)" }, { "&reg;", "(R)" },
     { "&trade;", "(tm)" },
+    { "&lsquo;", "\xe2\x80\x98" }, { "&rsquo;", "\xe2\x80\x99" },
+    { "&ldquo;", "\xe2\x80\x9c" }, { "&rdquo;", "\xe2\x80\x9d" },
+    { "&bull;", "\xe2\x80\xa2" },  { "&middot;", "\xc2\xb7" },
+    { "&laquo;", "\xc2\xab" },      { "&raquo;", "\xc2\xbb" },
+    { "&larr;", "\xe2\x86\x90" },  { "&rarr;", "\xe2\x86\x92" },
+    { "&times;", "\xc3\x97" },      { "&deg;", "\xc2\xb0" },
+    { "&euro;", "\xe2\x82\xac" },  { "&pound;", "\xc2\xa3" },
+    { "&shy;", "" },                  { "&zwj;", "" }, { "&zwnj;", "" },
     { NULL, NULL }
 };
 
@@ -130,51 +139,115 @@ static void decode_attr(char *s) {
     *w = '\0';
 }
 
-/* ---- tags --------------------------------------------------------------- */
+/* ---- tags and attributes ------------------------------------------------ */
 
-/* If html+i begins an <a ...> open tag with an href attribute, copy the
- * (entity-decoded, trimmed) value into url. Returns 1 if an href was found. */
-static int capture_href(const char *html, size_t i, size_t len, char *url, size_t urlsz) {
-    const char *p, *end, *q;
-    if (!at(html, i, len, "<a") || i + 2 >= len || !is_ws(html[i + 2])) return 0;
-    end = memchr(html + i, '>', len - i);
-    if (!end) return 0;
-    for (p = html + i + 2; p + 4 <= end; p++) {
-        /* "href" as a whole attribute name (not data-href) */
-        if (!is_ws(p[-1]) || strncasecmp(p, "href", 4) != 0) continue;
-        q = p + 4;
-        while (q < end && is_ws(*q)) q++;
-        if (q >= end || *q != '=') continue;
-        q++;
-        while (q < end && is_ws(*q)) q++;
-        if (q < end && (*q == '"' || *q == '\'')) {
-            char quote = *q++;
-            p = q;
-            q = memchr(p, quote, (size_t)(end - p));
-            if (!q) q = end;
-        } else {
-            p = q;
-            while (q < end && !is_ws(*q)) q++;
+/* Index of the '>' that ends the tag starting at html[i] (== '<'), honouring
+ * quoted attribute values. If a quote is never closed, falls back to the
+ * first '>' after i. Returns len if there is no '>' at all. */
+static size_t tag_end(const char *html, size_t i, size_t len) {
+    size_t k;
+    char q = 0, prev = 0;
+    for (k = i + 1; k < len; k++) {
+        char c = html[k];
+        if (q) {
+            if (c == q) q = 0;
+        } else if ((c == '"' || c == '\'') && prev == '=') {
+            q = c;
+        } else if (c == '>') {
+            return k;
         }
-        {
-            size_t n = (size_t)(q - p);
-            if (n >= urlsz) n = urlsz - 1;
-            memcpy(url, p, n);
-            url[n] = '\0';
+        if (!is_ws(c)) prev = c;
+    }
+    if (q) {
+        const char *g = memchr(html + i, '>', len - i);
+        if (g) return (size_t)(g - html);
+    }
+    return len;
+}
+
+/* Look up attribute `name` in the attribute text [p, end). If present, copy
+ * its value (entity-decoded, trimmed; "" for a bare boolean attribute) into
+ * val and return 1. */
+static int get_attr(const char *p, const char *end, const char *name,
+                    char *val, size_t valsz) {
+    size_t want = strlen(name);
+    while (p < end) {
+        const char *ns, *vs, *ve;
+        size_t nl;
+        while (p < end && (is_ws(*p) || *p == '/')) p++;
+        if (p >= end) break;
+        ns = p;
+        while (p < end && !is_ws(*p) && *p != '=' && *p != '/') p++;
+        nl = (size_t)(p - ns);
+        while (p < end && is_ws(*p)) p++;
+        vs = ve = p;
+        if (p < end && *p == '=') {
+            p++;
+            while (p < end && is_ws(*p)) p++;
+            if (p < end && (*p == '"' || *p == '\'')) {
+                char q = *p++;
+                vs = p;
+                while (p < end && *p != q) p++;
+                ve = p;
+                if (p < end) p++;
+            } else {
+                vs = p;
+                while (p < end && !is_ws(*p)) p++;
+                ve = p;
+            }
         }
-        decode_attr(url);
-        /* trim surrounding whitespace */
-        {
-            char *s = url, *e;
-            while (is_ws(*s)) s++;
-            if (s != url) memmove(url, s, strlen(s) + 1);
-            e = url + strlen(url);
-            while (e > url && is_ws(e[-1])) *--e = '\0';
+        if (nl == want && strncasecmp(ns, name, want) == 0) {
+            size_t n = (size_t)(ve - vs);
+            if (valsz == 0) return 1;
+            if (n >= valsz) n = valsz - 1;
+            memcpy(val, vs, n);
+            val[n] = '\0';
+            decode_attr(val);
+            {   /* trim */
+                char *s = val, *e;
+                while (is_ws(*s)) s++;
+                if (s != val) memmove(val, s, strlen(s) + 1);
+                e = val + strlen(val);
+                while (e > val && is_ws(e[-1])) *--e = '\0';
+            }
+            return 1;
         }
-        return url[0] != '\0';
     }
     return 0;
 }
+
+static int in_list(const char *name, const char *const *list) {
+    for (; *list; list++) if (strcmp(name, *list) == 0) return 1;
+    return 0;
+}
+
+/* Void elements never have content or a closing tag. */
+static const char *const VOID_EL[] = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "keygen",
+    "link", "meta", "param", "source", "track", "wbr", NULL };
+/* Raw-text elements: their content is not markup and is never shown. */
+static const char *const RAW_EL[] = {
+    "script", "style", "title", "textarea", "xmp", "noembed", "iframe", NULL };
+/* Elements whose whole subtree produces no text (no JS, no plug-ins, no
+ * form controls here). <noscript> is deliberately NOT here: with no
+ * JavaScript, its content is exactly what the page wants us to show. */
+static const char *const SKIP_EL[] = {
+    "head", "svg", "math", "select", "button", "video", "audio", "canvas",
+    "object", "dialog", "template", "datalist", "map", NULL };
+/* Also skipped in reader mode. */
+static const char *const READER_SKIP_EL[] = {
+    "nav", "aside", "footer", "form", "menu", NULL };
+static const char *const BLOCK_EL[] = {
+    "address", "article", "aside", "blockquote", "center", "dd", "details",
+    "dialog", "div", "dl", "dt", "fieldset", "figcaption", "figure",
+    "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup",
+    "hr", "li", "main", "nav", "ol", "p", "pre", "section", "summary",
+    "table", "tbody", "thead", "tfoot", "tr", "ul", "caption", "legend",
+    "body", "html", "noscript", "menu", NULL };
+/* Blocks that also get a blank line around them. */
+static const char *const PARA_EL[] = {
+    "p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "table",
+    "figure", "hr", "dl", NULL };
 
 /* ---- the renderer ------------------------------------------------------- */
 
@@ -183,6 +256,12 @@ typedef struct {
     size_t  n, cap;
     int     failed;
 } Links;
+
+typedef struct {
+    PfSpan *v;
+    size_t  n, cap;
+    int     failed;
+} Spans;
 
 static void links_add(Links *L, size_t start, size_t end, const char *href) {
     char *h;
@@ -203,104 +282,459 @@ static void links_add(Links *L, size_t start, size_t end, const char *href) {
     L->n++;
 }
 
+static void spans_add(Spans *S, size_t start, size_t end, unsigned style) {
+    if (S->failed) return;
+    if (S->n == S->cap) {
+        size_t nc = S->cap ? S->cap * 2 : 32;
+        PfSpan *nv = (PfSpan *)realloc(S->v, nc * sizeof(PfSpan));
+        if (!nv) { S->failed = 1; return; }
+        S->v = nv;
+        S->cap = nc;
+    }
+    S->v[S->n].start = start;
+    S->v[S->n].end = end;
+    S->v[S->n].style = style;
+    S->n++;
+}
+
+#define NOSTART ((size_t)-1)
+#define MAX_DEPTH 512
+
+/* Element flags */
+#define E_SKIP 1u    /* subtree produces no text */
+#define E_READ 2u    /* reader-mode root (main/article) */
+#define E_PRE  4u    /* whitespace preserved */
+#define E_LINK 8u    /* <a href> */
+#define E_LIST 16u   /* ul/ol/menu */
+#define E_OL   32u
+
+typedef struct {
+    char     name[16];
+    unsigned f;
+    unsigned style;     /* PF_* style this element applies, 0 if none */
+    size_t   start;     /* where its styled/linked text starts, NOSTART until text */
+    char    *href;      /* E_LINK only (malloc'd) */
+    char    *label;     /* E_LINK: aria-label/title, else first img alt (malloc'd) */
+    int      had_img;   /* E_LINK: contained an <img> */
+    int      counter;   /* E_OL: last item number */
+} Elem;
+
+typedef struct {
+    Out      o;
+    Links   *links;     /* NULL: plain mode, URLs shown inline */
+    Spans   *spans;     /* NULL in plain mode */
+    int      reader;    /* reader mode in effect */
+    Elem     st[MAX_DEPTH];
+    int      depth;
+    int      skip, read, pre, lists;   /* counts of open elements with E_* */
+    int      unstarted;                /* open styled/link elements awaiting text */
+    int      link_open;                /* an <a href> is on the stack */
+    int      pending_space, cell_gap, cells;
+    int      cells_open;               /* open td/th elements */
+    size_t   cell_start;               /* output offset where the current cell began */
+} R;
+
+static int visible(const R *r) {
+    return r->skip == 0 && (!r->reader || r->read > 0);
+}
+
+/* About to write visible text: emit any pending collapsed whitespace, and
+ * mark where open styled elements and links start. */
+static void before_text(R *r) {
+    if (r->o.j > 0 && !last_is_nl(&r->o)) {
+        if (r->cell_gap) puts_(&r->o, "   ");
+        else if (r->pending_space && r->o.buf[r->o.j - 1] != ' ') put(&r->o, ' ');
+    }
+    r->pending_space = r->cell_gap = 0;
+    if (r->unstarted) {
+        int d;
+        for (d = 0; d < r->depth; d++) {
+            Elem *e = &r->st[d];
+            if ((e->style || (e->f & E_LINK)) && e->start == NOSTART) e->start = r->o.j;
+        }
+        r->unstarted = 0;
+    }
+}
+
+static void text_byte(R *r, unsigned char c) {
+    if (!visible(r)) return;
+    if (!r->pre && is_ws((char)c)) { r->pending_space = 1; return; }
+    before_text(r);
+    put(&r->o, c);
+}
+
+static void text_str(R *r, const char *s) { while (*s) text_byte(r, (unsigned char)*s++); }
+
+/* A line break (para: blank line) at a block boundary. */
+static void block(R *r, int para) {
+    if (!visible(r)) return;
+    /* A block at the very start of a table cell (e.g. HN's <center>) does
+     * not break the row; the cell gap still separates it. */
+    if (r->cells_open > 0 && r->o.j == r->cell_start) return;
+    r->pending_space = r->cell_gap = 0;
+    if (r->o.j == 0) return;
+    if (!last_is_nl(&r->o)) put(&r->o, '\n');
+    if (para) put(&r->o, '\n');   /* put() caps a run at two */
+}
+
+/* End of an element's text: the output offset, minus trailing line breaks
+ * that its own block children wrote (a span should not cover them). */
+static size_t text_end(const R *r, size_t start) {
+    size_t end = r->o.j;
+    while (end > start && r->o.buf[end - 1] == '\n') end--;
+    return end;
+}
+
+static void elem_close(R *r, Elem *e) {
+    if (e->f & E_LINK) {
+        if (visible(r)) {
+            if (r->links) {
+                /* No visible text: name it by aria-label/title/img alt; an
+                 * image link with none of those is "[link]"; a text-less,
+                 * image-less link is a CSS icon and is left out. */
+                if (e->start == NOSTART) {
+                    if (e->label && e->label[0]) text_str(r, e->label);
+                    else if (e->had_img) text_str(r, "[link]");
+                }
+                if (e->start != NOSTART && text_end(r, e->start) > e->start)
+                    links_add(r->links, e->start, text_end(r, e->start), e->href);
+            } else if (e->href) {
+                put(&r->o, ' '); put(&r->o, '<'); puts_(&r->o, e->href); put(&r->o, '>');
+            }
+        }
+        r->link_open = 0;
+    }
+    if (e->style && r->spans && e->start != NOSTART && text_end(r, e->start) > e->start)
+        spans_add(r->spans, e->start, text_end(r, e->start), e->style);
+    free(e->href);
+    free(e->label);
+    e->href = e->label = NULL;
+}
+
+/* Pop the stack down to (and including) index d. */
+static void pop_to(R *r, int d) {
+    while (r->depth > d) {
+        Elem *e = &r->st[r->depth - 1];
+        int para;
+        elem_close(r, e);     /* while still on the stack: "[link]" must start it */
+        r->depth--;
+        if (e->f & E_SKIP) r->skip--;
+        if (e->f & E_READ) r->read--;
+        if (e->f & E_PRE)  r->pre--;
+        if (e->f & E_LIST) r->lists--;
+        if (!strcmp(e->name, "td") || !strcmp(e->name, "th")) r->cells_open--;
+        para = in_list(e->name, PARA_EL) ||
+               ((e->f & E_LIST) && r->lists == 0);
+        if (in_list(e->name, BLOCK_EL)) block(r, para);
+    }
+}
+
+static int find_open(const R *r, const char *name) {
+    int d;
+    for (d = r->depth - 1; d >= 0; d--) if (strcmp(r->st[d].name, name) == 0) return d;
+    return -1;
+}
+
+/* Hidden by attribute: hidden, aria-hidden="true", inline display:none /
+ * visibility:hidden, or a common "visually hidden" class. */
+static int attr_hidden(const char *a, const char *ae) {
+    char v[256];
+    if (get_attr(a, ae, "hidden", NULL, 0)) return 1;
+    if (get_attr(a, ae, "aria-hidden", v, sizeof(v)) && strcasecmp(v, "true") == 0) return 1;
+    if (get_attr(a, ae, "style", v, sizeof(v))) {
+        char *w = v, *s;
+        for (s = v; *s; s++) if (!is_ws(*s)) *w++ = (char)((*s >= 'A' && *s <= 'Z') ? *s + 32 : *s);
+        *w = '\0';
+        if (strstr(v, "display:none") || strstr(v, "visibility:hidden")) return 1;
+    }
+    if (get_attr(a, ae, "class", v, sizeof(v))) {
+        static const char *const HID[] = { "hidden", "sr-only", "visually-hidden",
+                                           "visuallyhidden", "screen-reader-text", NULL };
+        char *tok = v;
+        while (*tok) {
+            char *e = tok;
+            char save;
+            while (*e && !is_ws(*e)) e++;
+            save = *e; *e = '\0';
+            if (in_list(tok, HID)) return 1;
+            /* Closed-until-clicked menus and overlays: without CSS and JS
+             * they would show as walls of links (Wikipedia's language list,
+             * cookie banners). Matched as substrings of a class name. */
+            if (strstr(tok, "dropdown") || strstr(tok, "cookie") ||
+                strstr(tok, "consent") || strstr(tok, "modal") ||
+                strstr(tok, "popover")) return 1;
+            *e = save;
+            tok = e;
+            while (is_ws(*tok)) tok++;
+        }
+    }
+    return 0;
+}
+
+static void open_tag(R *r, const char *name, const char *a, const char *ae, int selfclose) {
+    Elem *e;
+    unsigned f = 0, style = 0;
+    char v[2048];
+
+    if (strcmp(name, "br") == 0) {
+        if (visible(r)) { r->pending_space = r->cell_gap = 0; put(&r->o, '\n'); }
+        return;
+    }
+    if (strcmp(name, "img") == 0) {
+        /* Images are not loaded. An image's alt text can name a link that
+         * has no text of its own; that is decided when the link closes. */
+        if (r->link_open) {
+            int d = find_open(r, "a");
+            if (d >= 0) {
+                Elem *l = &r->st[d];
+                l->had_img = 1;
+                if (!l->label && get_attr(a, ae, "alt", v, sizeof(v)) && v[0]) {
+                    l->label = (char *)malloc(strlen(v) + 1);
+                    if (l->label) strcpy(l->label, v);
+                }
+            }
+        }
+        return;
+    }
+    if (strcmp(name, "body") == 0) {   /* body content ends an unclosed <head> */
+        int d = find_open(r, "head");
+        if (d >= 0) pop_to(r, d);
+    }
+    if (strcmp(name, "a") == 0 && r->link_open) {   /* <a> closes an open <a> */
+        int d = find_open(r, "a");
+        if (d >= 0) pop_to(r, d);
+    }
+    if (strcmp(name, "li") == 0 || strcmp(name, "dt") == 0 || strcmp(name, "dd") == 0) {
+        /* an unclosed <li> ends at the next <li> of the same list */
+        int d = find_open(r, name);
+        int l = r->depth - 1;
+        while (l >= 0 && !(r->st[l].f & E_LIST)) l--;
+        if (d >= 0 && d > l) pop_to(r, d);
+    }
+    if (strcmp(name, "p") == 0) {
+        int d = find_open(r, "p");
+        if (d >= 0 && d == r->depth - 1) pop_to(r, d);
+    }
+
+    if (in_list(name, BLOCK_EL)) block(r, in_list(name, PARA_EL) ||
+                                   ((!strcmp(name, "ul") || !strcmp(name, "ol")) && r->lists == 0));
+
+    if (strcmp(name, "hr") == 0 || in_list(name, VOID_EL) || selfclose) return;
+
+    if (in_list(name, SKIP_EL) || (r->reader && in_list(name, READER_SKIP_EL)) ||
+        attr_hidden(a, ae))
+        f |= E_SKIP;
+    if (!strcmp(name, "main") || !strcmp(name, "article") ||
+        (get_attr(a, ae, "role", v, sizeof(v)) && !strcasecmp(v, "main")))
+        f |= E_READ;
+    if (!strcmp(name, "pre")) { f |= E_PRE; style |= PF_MONO; }
+    if (!strcmp(name, "ul") || !strcmp(name, "ol") || !strcmp(name, "menu")) f |= E_LIST;
+    if (!strcmp(name, "ol")) f |= E_OL;
+    if (!strcmp(name, "b") || !strcmp(name, "strong") || !strcmp(name, "th")) style |= PF_BOLD;
+    if (!strcmp(name, "i") || !strcmp(name, "em") || !strcmp(name, "cite") ||
+        !strcmp(name, "dfn") || !strcmp(name, "var")) style |= PF_ITALIC;
+    if (!strcmp(name, "code") || !strcmp(name, "kbd") || !strcmp(name, "samp") ||
+        !strcmp(name, "tt")) style |= PF_MONO;
+    if (name[0] == 'h' && name[1] >= '1' && name[1] <= '6' && name[2] == '\0')
+        style |= PF_BOLD | PF_HEADING(name[1] - '0');
+
+    /* list items, definition lists, table cells */
+    if (!strcmp(name, "li") && visible(r)) {
+        int l = r->depth - 1, k;
+        while (l >= 0 && !(r->st[l].f & E_LIST)) l--;
+        for (k = 1; k < r->lists; k++) puts_(&r->o, "  ");
+        if (l >= 0 && (r->st[l].f & E_OL)) {
+            char num[16];
+            snprintf(num, sizeof(num), " %d. ", ++r->st[l].counter);
+            puts_(&r->o, num);
+        } else {
+            puts_(&r->o, " - ");
+        }
+        r->pending_space = 0;
+    }
+    if (!strcmp(name, "dd") && visible(r)) { puts_(&r->o, "    "); r->pending_space = 0; }
+    if (!strcmp(name, "tr")) { block(r, 0); r->cells = 0; }
+    if ((!strcmp(name, "td") || !strcmp(name, "th")) && visible(r)) {
+        if (r->cells++ > 0) r->cell_gap = 1;
+    }
+    if (!strcmp(name, "td") || !strcmp(name, "th")) {
+        if (r->depth < MAX_DEPTH) r->cells_open++;
+        r->cell_start = r->o.j;
+    }
+
+    if (r->depth >= MAX_DEPTH) return;    /* absurd nesting: stop tracking */
+    e = &r->st[r->depth++];
+    strncpy(e->name, name, sizeof(e->name) - 1);
+    e->name[sizeof(e->name) - 1] = '\0';
+    e->f = f;
+    e->style = style;
+    e->start = NOSTART;
+    e->href = NULL;
+    e->label = NULL;
+    e->had_img = 0;
+    e->counter = 0;
+    if (!strcmp(name, "a") && get_attr(a, ae, "href", v, sizeof(v)) && v[0]) {
+        e->href = (char *)malloc(strlen(v) + 1);
+        if (e->href) { strcpy(e->href, v); e->f |= E_LINK; r->link_open = 1; }
+        if (e->href && ((get_attr(a, ae, "aria-label", v, sizeof(v)) && v[0]) ||
+                        (get_attr(a, ae, "title", v, sizeof(v)) && v[0]))) {
+            e->label = (char *)malloc(strlen(v) + 1);
+            if (e->label) strcpy(e->label, v);
+        }
+    }
+    if (f & E_SKIP) r->skip++;
+    if (f & E_READ) r->read++;
+    if (f & E_PRE)  r->pre++;
+    if (f & E_LIST) r->lists++;
+    if (e->style || (e->f & E_LINK)) r->unstarted = 1;
+}
+
+/* Does the page have a reader-mode root (<main>, <article>, role="main")? */
+static int has_reader_root(const char *html, size_t len) {
+    size_t i;
+    for (i = 0; i + 5 < len; i++) {
+        if (html[i] != '<') continue;
+        if ((at(html, i, len, "<main") && (is_ws(html[i + 5]) || html[i + 5] == '>')) ||
+            (at(html, i, len, "<article") && i + 8 < len &&
+             (is_ws(html[i + 8]) || html[i + 8] == '>')))
+            return 1;
+    }
+    for (i = 0; i + 11 <= len; i++)
+        if (at(html, i, len, "role=\"main\"") || at(html, i, len, "role='main'")) return 1;
+    return 0;
+}
+
 /* links == NULL: plain-text mode, links shown inline as "text <URL>".
  * links != NULL: page mode, link spans recorded, no inline URLs. */
-static char *render(const char *html, size_t html_len, Links *links, size_t *out_len) {
-    Out o;
+static char *render(const char *html, size_t html_len, Links *links, Spans *spans,
+                    unsigned opts, int *reader_used, size_t *out_len) {
+    R *r;
     size_t i;
-    int in_tag = 0, in_script = 0, link_open = 0;
-    size_t link_start = 0;
-    char href[2048], next_href[2048];
+    char *text;
 
-    href[0] = '\0';
-    /* 2x + slack: block-element expansion and inline URLs can make output
-     * longer than the input; put() also refuses to write past cap. */
-    o.cap = html_len * 2 + 64;
-    o.buf = (char *)malloc(o.cap);
-    o.j = 0;
-    o.nl = 0;
-    if (!o.buf) return NULL;
+    r = (R *)calloc(1, sizeof(R));
+    if (!r) return NULL;
+    /* 2x + slack: bullets and numbering can make output longer than the
+     * input; put() also refuses to write past cap. */
+    r->o.cap = html_len * 2 + 64;
+    r->o.buf = (char *)malloc(r->o.cap);
+    if (!r->o.buf) { free(r); return NULL; }
+    r->links = links;
+    r->spans = spans;
+    r->reader = (opts & PF_OPT_READER) && has_reader_root(html, html_len);
+    if (reader_used) *reader_used = r->reader;
 
     for (i = 0; i < html_len; i++) {
         char c = html[i];
-
-        if (at(html, i, html_len, "<script")) in_script = 1;
-        if (at(html, i, html_len, "</script>")) { in_script = 0; i += 8; continue; }
-        if (at(html, i, html_len, "<style")) in_script = 1;
-        if (at(html, i, html_len, "</style>")) { in_script = 0; i += 7; continue; }
-
         if (c == '<') {
-            if (at(html, i, html_len, "<br>") || at(html, i, html_len, "<br/") ||
-                at(html, i, html_len, "<br ")) {
-                put(&o, '\n');
+            size_t ns, k, e;
+            int closing;
+            char name[16];
+            size_t nl = 0;
+
+            if (at(html, i, html_len, "<!--")) {
+                for (k = i + 4; k + 3 <= html_len; k++)
+                    if (html[k] == '-' && html[k + 1] == '-' && html[k + 2] == '>') break;
+                i = (k + 3 <= html_len) ? k + 2 : html_len;
+                continue;
             }
-            if (at(html, i, html_len, "<p") || at(html, i, html_len, "<d")) {
-                if (!last_is_nl(&o)) put(&o, '\n');
+            if (i + 1 < html_len && (html[i + 1] == '!' || html[i + 1] == '?')) {
+                e = tag_end(html, i, html_len);
+                i = e;
+                continue;
             }
-            if (at(html, i, html_len, "<li") && i + 3 < html_len &&
-                (html[i + 3] == '>' || is_ws(html[i + 3]))) {   /* not <link> */
-                if (!last_is_nl(&o)) put(&o, '\n');
-                puts_(&o, " - ");
+            closing = (i + 1 < html_len && html[i + 1] == '/');
+            ns = i + 1 + (size_t)closing;
+            for (k = ns; k < html_len; k++) {
+                char ch = html[k];
+                int ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                         (k > ns && ((ch >= '0' && ch <= '9') || ch == '-' || ch == ':'));
+                if (!ok) break;
+                if (nl < sizeof(name) - 1) name[nl++] = (char)((ch >= 'A' && ch <= 'Z') ? ch + 32 : ch);
             }
-            if (at(html, i, html_len, "<h1") || at(html, i, html_len, "<h2") ||
-                at(html, i, html_len, "<h3")) {
-                if (!last_is_nl(&o)) put(&o, '\n');
-                put(&o, '\n');
+            name[nl] = '\0';
+            if (nl == 0) {          /* not a tag: a literal '<' */
+                text_byte(r, '<');
+                continue;
             }
-            if (!in_script && capture_href(html, i, html_len, next_href, sizeof(next_href))) {
-                if (links) {
-                    /* An unclosed <a> ends where the next one starts, with its own href. */
-                    if (link_open && o.j > link_start) links_add(links, link_start, o.j, href);
-                    link_open = 1;
-                    link_start = o.j;
+            e = tag_end(html, i, html_len);
+            if (closing) {
+                int d = find_open(r, name);
+                if (d >= 0) pop_to(r, d);
+                else if (!strcmp(name, "p") || !strcmp(name, "br")) block(r, 0);
+            } else if (in_list(name, RAW_EL)) {
+                /* skip to the matching close tag */
+                size_t m;
+                for (m = (e < html_len ? e + 1 : html_len); m + 2 + nl <= html_len; m++) {
+                    if (html[m] == '<' && html[m + 1] == '/' &&
+                        strncasecmp(html + m + 2, name, nl) == 0 &&
+                        (m + 2 + nl == html_len || html[m + 2 + nl] == '>' ||
+                         is_ws(html[m + 2 + nl])))
+                        break;
                 }
-                memcpy(href, next_href, sizeof(href));
+                if (m + 2 + nl > html_len) { i = html_len; continue; }
+                e = tag_end(html, m, html_len);
+            } else {
+                const char *ae = html + (e < html_len ? e : html_len);
+                int selfclose = (e < html_len && e > ns && html[e - 1] == '/');
+                open_tag(r, name, html + k, ae, selfclose);
             }
-            if (!in_script && at(html, i, html_len, "</a") && i + 3 < html_len &&
-                (html[i + 3] == '>' || is_ws(html[i + 3])) && href[0]) {
-                if (links) {
-                    if (link_open) {
-                        if (o.j == link_start) puts_(&o, "[link]");
-                        links_add(links, link_start, o.j, href);
-                        link_open = 0;
-                    }
-                } else {
-                    put(&o, ' '); put(&o, '<'); puts_(&o, href); put(&o, '>');
-                }
-                href[0] = '\0';
-            }
-            in_tag = 1;
+            i = e;    /* the loop's i++ moves past '>' */
             continue;
         }
-        if (c == '>') { in_tag = 0; continue; }
-
-        if (!in_tag && !in_script) {
-            if (c == '&') i = decode_entity(html, i, html_len, &o);
-            else put(&o, (unsigned char)c);
+        if (c == '&') {
+            char tmp[16];
+            Out t;
+            size_t q;
+            t.buf = tmp; t.j = 0; t.cap = sizeof(tmp); t.nl = 0;
+            i = decode_entity(html, i, html_len, &t);
+            for (q = 0; q < t.j; q++) text_byte(r, (unsigned char)tmp[q]);
+            continue;
         }
+        text_byte(r, (unsigned char)c);
     }
-    if (links && link_open && o.j > link_start) links_add(links, link_start, o.j, href);
+    pop_to(r, 0);
 
-    o.buf[o.j] = '\0';
-    if (out_len) *out_len = o.j;
-    return o.buf;
+    /* no trailing blank lines */
+    while (r->o.j > 0 && r->o.buf[r->o.j - 1] == '\n' && r->o.j > 1 &&
+           r->o.buf[r->o.j - 2] == '\n')
+        r->o.j--;
+    r->o.buf[r->o.j] = '\0';
+    if (out_len) *out_len = r->o.j;
+    text = r->o.buf;
+    free(r);
+    return text;
 }
 
-PfPage *pf_render_page(const char *html, size_t html_len) {
+PfPage *pf_render_page_opts(const char *html, size_t html_len, unsigned opts) {
     Links L;
+    Spans S;
     PfPage *page = (PfPage *)calloc(1, sizeof(PfPage));
     if (!page) return NULL;
     memset(&L, 0, sizeof(L));
-    page->text = render(html, html_len, &L, &page->text_len);
-    if (!page->text || L.failed) {
-        page->links = L.v;
-        page->nlinks = L.n;
+    memset(&S, 0, sizeof(S));
+    page->text = render(html, html_len, &L, &S, opts, &page->reader, &page->text_len);
+    page->links = L.v;
+    page->nlinks = L.n;
+    page->spans = S.v;
+    page->nspans = S.n;
+    if (!page->text || L.failed || S.failed) {
         pf_page_free(page);
         return NULL;
     }
-    page->links = L.v;
-    page->nlinks = L.n;
+    /* a trailing-newline trim may have cut the end of a span */
+    {
+        size_t k;
+        for (k = 0; k < page->nlinks; k++)
+            if (page->links[k].end > page->text_len) page->links[k].end = page->text_len;
+        for (k = 0; k < page->nspans; k++)
+            if (page->spans[k].end > page->text_len) page->spans[k].end = page->text_len;
+    }
     return page;
+}
+
+PfPage *pf_render_page(const char *html, size_t html_len) {
+    return pf_render_page_opts(html, html_len, 0);
 }
 
 void pf_page_free(PfPage *page) {
@@ -308,8 +742,38 @@ void pf_page_free(PfPage *page) {
     if (!page) return;
     for (k = 0; k < page->nlinks; k++) free(page->links[k].href);
     free(page->links);
+    free(page->spans);
     free(page->text);
     free(page);
+}
+
+typedef struct { size_t off; size_t idx; } OffIdx;
+
+static int cmp_off(const void *a, const void *b) {
+    size_t x = ((const OffIdx *)a)->off, y = ((const OffIdx *)b)->off;
+    return x < y ? -1 : x > y;
+}
+
+int pf_utf16_offsets(const PfPage *page, const size_t *byte_off,
+                     unsigned long *u16_off, size_t n) {
+    OffIdx *v;
+    size_t k, b = 0;
+    unsigned long u = 0;
+    const unsigned char *t = (const unsigned char *)page->text;
+    if (n == 0) return 0;
+    v = (OffIdx *)malloc(n * sizeof(OffIdx));
+    if (!v) return -1;
+    for (k = 0; k < n; k++) { v[k].off = byte_off[k]; v[k].idx = k; }
+    qsort(v, n, sizeof(OffIdx), cmp_off);
+    for (k = 0; k < n; k++) {
+        while (b < v[k].off && b < page->text_len) {
+            unsigned char ch = t[b++];
+            if ((ch & 0xC0) != 0x80) u += (ch >= 0xF0) ? 2 : 1;  /* 4-byte = surrogate pair */
+        }
+        u16_off[v[k].idx] = u;
+    }
+    free(v);
+    return 0;
 }
 
 void pf_page_utf16_ranges(const PfPage *page, unsigned long *starts, unsigned long *lens) {
@@ -337,7 +801,7 @@ void pf_page_utf16_ranges(const PfPage *page, unsigned long *starts, unsigned lo
 }
 
 char *pf_strip_html(const char *html, size_t html_len) {
-    return render(html, html_len, NULL, NULL);
+    return render(html, html_len, NULL, NULL, 0, NULL, NULL);
 }
 
 void pf_extract_title(const char *html, size_t len, char *title_buf, size_t bufsz) {

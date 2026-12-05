@@ -173,6 +173,7 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
     Bookmarks     bookmarks;
     char          pageTitle[256];
     int           viewSource;
+    int           readerMode;   /* show only <main>/<article> when the page has one */
 }
 - (void)createUI;
 - (void)navigateTo:(NSString *)url pushHistory:(BOOL)push;
@@ -183,6 +184,7 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
 - (void)addBookmarkAction:(id)sender;
 - (void)bookmarkSelected:(id)sender;
 - (void)viewSourceAction:(id)sender;
+- (void)readerModeAction:(id)sender;
 - (void)rebuildBookmarkMenu;
 - (void)updateNavButtons;
 - (void)setStatus:(NSString *)text;
@@ -197,6 +199,7 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
     bookmarks_load(&bookmarks);
     pageTitle[0] = '\0';
     viewSource = 0;
+    readerMode = 1;
 
     /* Create window */
     window = [[NSWindow alloc]
@@ -438,8 +441,27 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
 
 /* Render HTML into the content view with clickable links. Returns the number
  * of links made clickable (http/https targets only). */
+/* Font for a styled run. Headings and bold use the system font's bold face;
+ * italic is done with NSObliquenessAttributeName by the caller because
+ * Lucida Grande, the Tiger/Leopard system font, has no italic face. */
+static NSFont *font_for_style(unsigned style) {
+    unsigned h = PF_HEADING_LEVEL(style);
+    if (h) {
+        static const float sizes[7] = { 0, 20, 17, 15, 13, 12, 12 };
+        return [NSFont boldSystemFontOfSize:sizes[h]];
+    }
+    if (style & PF_MONO) {
+        NSFont *m = [NSFont fontWithName:@"Monaco" size:11];
+        if (m && (style & PF_BOLD))
+            m = [[NSFontManager sharedFontManager] convertFont:m toHaveTrait:NSBoldFontMask];
+        return m;
+    }
+    if (style & PF_BOLD) return [NSFont boldSystemFontOfSize:12];
+    return nil;
+}
+
 - (int)showRenderedHTML:(const char *)body length:(size_t)len baseURL:(const char *)base {
-    PfPage *page = pf_render_page(body, len);
+    PfPage *page = pf_render_page_opts(body, len, readerMode ? PF_OPT_READER : 0);
     NSString *text;
     BOOL utf8 = YES;
     NSMutableAttributedString *as;
@@ -463,9 +485,43 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
         return 0;
     }
 
-    baseAttrs = [NSDictionary dictionaryWithObject:[NSFont fontWithName:@"Monaco" size:11]
+    baseAttrs = [NSDictionary dictionaryWithObject:[NSFont systemFontOfSize:12]
                                             forKey:NSFontAttributeName];
     as = [[NSMutableAttributedString alloc] initWithString:text attributes:baseAttrs];
+
+    /* Styled runs. Inner elements close first, so an enclosing heading's
+     * span comes later in the array and its font wins where they overlap. */
+    if (page->nspans > 0) {
+        size_t n = page->nspans, k;
+        size_t *off = (size_t *)malloc(2 * n * sizeof(size_t));
+        unsigned long *u = (unsigned long *)malloc(2 * n * sizeof(unsigned long));
+        if (off && u) {
+            unsigned long textLen = (unsigned long)[text length];
+            for (k = 0; k < n; k++) {
+                off[2 * k] = page->spans[k].start;
+                off[2 * k + 1] = page->spans[k].end;
+            }
+            if (!utf8) {
+                for (k = 0; k < 2 * n; k++) u[k] = (unsigned long)off[k];
+            } else if (pf_utf16_offsets(page, off, u, 2 * n) != 0) {
+                n = 0;
+            }
+            for (k = 0; k < n; k++) {
+                unsigned long st = u[2 * k], en = u[2 * k + 1];
+                unsigned style = page->spans[k].style;
+                NSFont *f;
+                if (en <= st || en > textLen) continue;
+                f = font_for_style(style);
+                if (f) [as addAttribute:NSFontAttributeName value:f range:NSMakeRange(st, en - st)];
+                if (style & PF_ITALIC)
+                    [as addAttribute:NSObliquenessAttributeName
+                               value:[NSNumber numberWithFloat:0.2f]
+                               range:NSMakeRange(st, en - st)];
+            }
+        }
+        free(off);
+        free(u);
+    }
 
     if (page->nlinks > 0) {
         unsigned long *st = (unsigned long *)malloc(page->nlinks * sizeof(unsigned long));
@@ -576,6 +632,14 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
     }
 }
 
+- (void)readerModeAction:(id)sender {
+    readerMode = !readerMode;
+    if ([sender respondsToSelector:@selector(setState:)])
+        [sender setState:readerMode ? NSOnState : NSOffState];
+    if (!viewSource && [[urlField stringValue] length] > 0)
+        [self navigateTo:[urlField stringValue] pushHistory:NO];
+}
+
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
     return YES;
 }
@@ -620,6 +684,13 @@ int main(int argc, char *argv[]) {
         keyEquivalent:@"u"];
     [srcItem setTarget:app];
     [viewMenu addItem:srcItem];
+    NSMenuItem *readerItem = [[NSMenuItem alloc]
+        initWithTitle:@"Reader Mode"
+               action:@selector(readerModeAction:)
+        keyEquivalent:@"r"];
+    [readerItem setTarget:app];
+    [readerItem setState:NSOnState];
+    [viewMenu addItem:readerItem];
     [viewMenuItem setSubmenu:viewMenu];
 
     /* Navigate menu */

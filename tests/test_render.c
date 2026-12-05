@@ -54,6 +54,33 @@ static void expect_nlinks(const char *html, size_t n, const char *label) {
     pf_page_free(pg);
 }
 
+/* Page mode with options: needle present (want=1) or absent (want=0). */
+static void expect_page(const char *html, unsigned opts, const char *needle, int want,
+                        const char *label) {
+    PfPage *pg = pf_render_page_opts(html, strlen(html), opts);
+    int ok = pg && ((strstr(pg->text, needle) != NULL) == want);
+    printf(ok ? "  PASS: %s\n" : "  FAIL: %s\n", label);
+    if (!ok) { fails++; printf("        got: [%s]\n", pg ? pg->text : "(null)"); }
+    pf_page_free(pg);
+}
+
+/* Some span covers exactly `text` and has all bits of `style`. */
+static void expect_span(const char *html, const char *text, unsigned style, const char *label) {
+    PfPage *pg = pf_render_page(html, strlen(html));
+    size_t k;
+    int ok = 0;
+    for (k = 0; pg && k < pg->nspans; k++) {
+        PfSpan *sp = &pg->spans[k];
+        if (sp->end - sp->start == strlen(text) &&
+            strncmp(pg->text + sp->start, text, strlen(text)) == 0 &&
+            (sp->style & style) == style) ok = 1;
+    }
+    printf(ok ? "  PASS: %s\n" : "  FAIL: %s\n", label);
+    if (!ok) { fails++; printf("        text: [%s], %lu spans\n", pg ? pg->text : "(null)",
+                               pg ? (unsigned long)pg->nspans : 0UL); }
+    pf_page_free(pg);
+}
+
 int main(void) {
     char title[128];
 
@@ -140,6 +167,75 @@ int main(void) {
         pg = pf_render_page(buf, sizeof(buf));
         printf(pg ? "  PASS: %s\n" : "  FAIL: %s\n", "unterminated input stays in bounds");
         if (!pg) fails++;
+        pf_page_free(pg);
+    }
+
+    /* 4. element stack: whitespace, blocks, tables, hidden content */
+    expect_page("<p>a\n     b</p>", 0, "a b", 1, "whitespace run collapses to one space");
+    expect_page("<div>\n   <p>x</p>\n   </div>", 0, " x", 0, "no space at the start of a line");
+    expect_page("<pre>a\n  b</pre>", 0, "a\n  b", 1, "<pre> keeps whitespace");
+    expect_page("<table><tr><td>1.</td><td>x</td></tr><tr><td>y</td></tr></table>", 0,
+                "1.   x\ny", 1, "table cells spaced, rows broken");
+    expect_page("<table><tr><td>1.</td><td><center><a href=\"/v\">x</a></center></td></tr></table>",
+                0, "1.   x", 1, "block at start of a cell keeps the row together");
+    expect_page("<html><head><title>T</title><style>p{}</style></head><body>B</body></html>",
+                0, "T", 0, "<head> and <title> not in the page text");
+    expect_page("<p hidden>no</p><p>yes</p>", 0, "no", 0, "hidden attribute");
+    expect_page("<div aria-hidden=\"true\">no</div>yes", 0, "no", 0, "aria-hidden=true");
+    expect_page("<span style=\"display: none\">no</span>yes", 0, "no", 0, "inline display:none");
+    expect_page("<span class=\"a sr-only\">no</span>yes", 0, "no", 0, "sr-only class");
+    expect_page("<div class=\"lang-dropdown\"><a href=\"/fr\">Fran\xc3\xa7" "ais</a></div>yes", 0,
+                "Fran", 0, "collapsed dropdown menu skipped");
+    expect_page("<svg><text>no</text></svg><button>no</button>yes", 0, "no", 0,
+                "svg and button produce no text");
+    expect_page("<noscript>needs js</noscript>", 0, "needs js", 1, "<noscript> shown (no JS here)");
+    expect_page("<!-- <p>no</p> -->yes", 0, "no", 0, "comments skipped");
+    expect_page("<script>if (a<b) document.write('</scr'+'ipt>no');</script>yes", 0, "no", 0,
+                "script skipped to its real close tag");
+    expect_page("a < b", 0, "a < b", 1, "literal < kept");
+    expect_page("<ol><li>a<li>b</ol>", 0, " 1. a\n 2. b", 1, "ordered list numbered");
+    expect_page("<ul><li>a<li>b</ul>", 0, " - a\n - b", 1, "unclosed <li> ends at the next");
+    expect_page("<p>&ldquo;hi&rdquo; &bull; x&shy;y</p>", 0, "\xe2\x80\x9chi\xe2\x80\x9d \xe2\x80\xa2 xy",
+                1, "curly quotes, bullet, soft hyphen");
+
+    /* 5. reader mode */
+    {
+        const char *h = "<nav>menu</nav><main><h1>T</h1><p>body</p><aside>ad</aside></main>"
+                        "<footer>foot</footer>";
+        PfPage *pg = pf_render_page_opts(h, strlen(h), PF_OPT_READER);
+        int ok = pg && pg->reader == 1 && strstr(pg->text, "body") && !strstr(pg->text, "menu") &&
+                 !strstr(pg->text, "foot") && !strstr(pg->text, "ad");
+        printf(ok ? "  PASS: %s\n" : "  FAIL: %s\n", "reader mode keeps <main>, drops nav/aside/footer");
+        if (!ok) { fails++; printf("        got: [%s]\n", pg ? pg->text : "(null)"); }
+        pf_page_free(pg);
+    }
+    expect_page("<nav>menu</nav><p>body</p>", PF_OPT_READER, "menu", 1,
+                "reader mode without <main>/<article> shows the whole page");
+    expect_page("<div role=\"main\">body</div><div>side</div>", PF_OPT_READER, "side", 0,
+                "role=main is a reader root");
+
+    /* 6. styles and link labels */
+    expect_span("<p>a <b>bold</b> c</p>", "bold", PF_BOLD, "<b> -> bold span");
+    expect_span("<p><em>it</em></p>", "it", PF_ITALIC, "<em> -> italic span");
+    expect_span("<p>x <code>c()</code></p>", "c()", PF_MONO, "<code> -> mono span");
+    expect_span("<h2>Head</h2>", "Head", PF_BOLD | PF_HEADING(2), "<h2> -> bold heading level 2");
+    expect_link("<a href=\"/s\" aria-label=\"Search\"><svg></svg></a>", 0, "Search", "/s",
+                "icon link named by aria-label");
+    expect_link("<a href=\"/i\"><img src=l.png alt=\"Logo\"></a>", 0, "Logo", "/i",
+                "image link named by its alt text");
+    expect_link("<a href=\"/c\"><img alt=\"Photo\"><h3>Story</h3></a>", 0, "Story", "/c",
+                "alt text not shown when the link has text");
+    expect_nlinks("<a href=\"/vote\"><div class=\"arrow\"></div></a>", 0,
+                  "text-less, image-less icon link left out");
+    {
+        const char *h = "\xc3\xa9<b>x</b>\xf0\x9f\x98\x80y";
+        PfPage *pg = pf_render_page(h, strlen(h));
+        size_t off[3] = { 7, 0, 2 };
+        unsigned long u[3];
+        /* bytes: e-acute(0-1) x(2) emoji(3-6) y(7); UTF-16 units: 1, 1, 2, 1 */
+        int ok = pg && pf_utf16_offsets(pg, off, u, 3) == 0 && u[0] == 4 && u[1] == 0 && u[2] == 1;
+        printf(ok ? "  PASS: %s\n" : "  FAIL: %s\n", "pf_utf16_offsets in any order");
+        if (!ok) { fails++; printf("        got %lu %lu %lu\n", u[0], u[1], u[2]); }
         pf_page_free(pg);
     }
     printf("\n%s\n", fails == 0 ? "ALL PASS" : "FAILED");
