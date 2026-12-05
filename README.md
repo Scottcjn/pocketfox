@@ -27,6 +27,19 @@ switches to the plain Aqua look; the choice is remembered.
 
 ![Classic skin on a Power Mac G5](docs/screens/classic-skin-g5.png)
 
+The start page, with the Elyan Labs logo (the toolbar logo opens
+elyanlabs.ai):
+
+![Start page](docs/screens/classic-skin-start-g5.png)
+
+Cmd-N opens a new window; Cmd-click opens a link in one:
+
+![A link opened in a second window](docs/screens/new-window-g5.png)
+
+The History menu: the last 25 pages, kept between runs:
+
+![History menu](docs/screens/history-menu-g5.png)
+
 Wikipedia in the plain skin, rendered as styled text with clickable links:
 
 ![Wikipedia article on a Power Mac G5](docs/screens/wikipedia-g5-after.png)
