@@ -26,6 +26,7 @@
 #include "pocketfox_cache.h"
 #include "pocketfox_cookies.h"
 #include "pocketfox_history.h"
+#import "pocketfox_skin.h"
 
 /* Forward declarations from pocketfox_ssl_tiger.c */
 extern int pocketfox_ssl_init(void);
@@ -205,6 +206,20 @@ static int bookmarks_remove(Bookmarks *bm, const char *url) {
 static float g_zoom = 1.0f;
 #define ZOOM(pt) ((float)(pt) * g_zoom)
 
+/* Look: 0 = plain Aqua, 1 = Classic (a 90s browser toolbar, grey pages,
+ * Times text, purple visited links) inside the Aqua window. View menu,
+ * remembered between runs. */
+static int g_skin = 1;
+#define RETRO (g_skin == 1)
+
+/* A font by name, else the system font: a missing font must not leave
+ * the page without one. */
+static NSFont *named_font(NSString *name, float size, BOOL bold) {
+    NSFont *f = [NSFont fontWithName:name size:size];
+    if (!f) return bold ? [NSFont boldSystemFontOfSize:size] : [NSFont systemFontOfSize:size];
+    return f;
+}
+
 /* One page load running on a background thread. The thread owns nothing
  * here after it hands the job back; the main thread frees it. */
 typedef struct {
@@ -245,6 +260,13 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     NSButton     *goBtn;
     NSButton     *bookmarkBtn;
     NSPopUpButton *bookmarkMenu;
+    NSButton     *reloadBtn;    /* Classic skin toolbar */
+    NSButton     *stopBtn;
+    NSButton     *homeBtn;
+    NSTextField  *locLabel;     /* "Location:" */
+    PfThrobber   *throbber;
+    NSScrollView *scrollView;   /* owned by the window's view tree */
+    BOOL          skipCache;    /* Reload: fetch again even for Back/Forward-style loads */
     History       history;
     char          pageTitle[256];
     int           viewSource;
@@ -256,7 +278,12 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
 + (PfBrowser *)openWindowWithURL:(NSString *)url;
 + (void)refreshAllBookmarkMenus;
 + (void)rerenderAll;
++ (void)reskinAll;
 - (NSWindow *)window;
+- (void)applySkin;
+- (void)showWelcome;
+- (void)reloadAction:(id)sender;
+- (void)homeAction:(id)sender;
 - (void)createUI;
 - (void)navigateTo:(NSString *)url pushHistory:(BOOL)push;
 - (void)goAction:(id)sender;
@@ -312,6 +339,15 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
         [[g_browsers objectAtIndex:i] rerender];
 }
 
++ (void)reskinAll {
+    unsigned i;
+    for (i = 0; i < [g_browsers count]; i++) {
+        PfBrowser *b = [g_browsers objectAtIndex:i];
+        [b applySkin];
+        [b rerender];
+    }
+}
+
 - (NSWindow *)window {
     return window;
 }
@@ -325,6 +361,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
         currentLoad = NULL;
     }
     loadGen++;
+    [throbber setSpinning:NO];   /* its timer holds the view */
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [contentView setDelegate:nil];
     [window setDelegate:nil];
@@ -339,6 +376,11 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     [goBtn release];
     [bookmarkBtn release];
     [bookmarkMenu release];
+    [reloadBtn release];
+    [stopBtn release];
+    [homeBtn release];
+    [locLabel release];
+    [throbber release];
     [contentView release];
     [statusBar release];
     [pageForms release];
@@ -414,7 +456,8 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     [bookmarkBtn setTitle:@"+"];
     [bookmarkBtn setTarget:self];
     [bookmarkBtn setAction:@selector(addBookmarkAction:)];
-    [bookmarkBtn setBezelStyle:NSRoundedBezelStyle];
+    [bookmarkBtn setBezelStyle:NSSmallSquareBezelStyle];   /* 10.4+; the rounded bezel clipped the "+" */
+    [bookmarkBtn setToolTip:@"Bookmark this page (Cmd-D)"];
     [bookmarkBtn setAutoresizingMask:NSViewMinXMargin];
     [content addSubview:bookmarkBtn];
 
@@ -428,8 +471,34 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     [self rebuildBookmarkMenu];
     [content addSubview:bookmarkMenu];
 
+    /* Classic skin controls (hidden in the plain skin; applySkin places them) */
+    reloadBtn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 58, 50)];
+    [reloadBtn setTarget:self];
+    [reloadBtn setAction:@selector(reloadAction:)];
+    [content addSubview:reloadBtn];
+    stopBtn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 58, 50)];
+    [stopBtn setTarget:self];
+    [stopBtn setAction:@selector(stopAction:)];
+    [stopBtn setEnabled:NO];
+    [content addSubview:stopBtn];
+    homeBtn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 58, 50)];
+    [homeBtn setTarget:self];
+    [homeBtn setAction:@selector(homeAction:)];
+    [content addSubview:homeBtn];
+    locLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 66, 18)];
+    [locLabel setEditable:NO];
+    [locLabel setSelectable:NO];
+    [locLabel setBezeled:NO];
+    [locLabel setDrawsBackground:NO];
+    [locLabel setAlignment:NSRightTextAlignment];
+    [locLabel setFont:[NSFont boldSystemFontOfSize:11]];
+    [locLabel setStringValue:@"Location:"];
+    [content addSubview:locLabel];
+    throbber = [[PfThrobber alloc] initWithFrame:NSMakeRect(0, 0, 48, 48)];
+    [content addSubview:throbber];
+
     /* ---- Content area ---- */
-    NSScrollView *scrollView = [[NSScrollView alloc]
+    scrollView = [[NSScrollView alloc]
         initWithFrame:NSMakeRect(10, 26, 840, 585)];
     [scrollView setHasVerticalScroller:YES];
     [scrollView setHasHorizontalScroller:NO];
@@ -443,6 +512,12 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     [contentView setEditable:NO];
     [contentView setDelegate:self];   /* textView:clickedOnLink:atIndex: */
     [contentView setUsesFindPanel:YES];   /* Cmd-F works on the page text */
+    /* Links keep their own colour (purple when visited); only the hand
+     * cursor comes from here. 10.3+. */
+    if ([contentView respondsToSelector:@selector(setLinkTextAttributes:)])
+        [contentView setLinkTextAttributes:[NSDictionary dictionaryWithObject:
+                                               [NSCursor pointingHandCursor]
+                                                                       forKey:NSCursorAttributeName]];
     [contentView setFont:[NSFont fontWithName:@"Monaco" size:ZOOM(11)]];
     [contentView setMinSize:NSMakeSize(0, sz.height)];
     [contentView setMaxSize:NSMakeSize(FLT_MAX, FLT_MAX)];
@@ -467,7 +542,95 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     [statusBar setAutoresizingMask:NSViewWidthSizable];
     [content addSubview:statusBar];
 
-    /* Welcome message */
+    [self applySkin];
+    [self showWelcome];
+    [window makeKeyAndOrderFront:nil];
+}
+
+/* Lay the window out for the current skin. Both skins use the same
+ * controls; the Classic one shows a second toolbar row. Frames come from
+ * the window's current size, so this also works on a resized window. */
+- (void)applySkin {
+    NSRect b = [[window contentView] bounds];
+    float W = (float)b.size.width, H = (float)b.size.height, top;
+    NSButton *row[5];
+    NSString *names[5];
+    int i;
+    unsigned topLeft = NSViewMaxXMargin | NSViewMinYMargin;
+    unsigned topRight = NSViewMinXMargin | NSViewMinYMargin;
+
+    row[0] = backBtn; row[1] = fwdBtn; row[2] = reloadBtn; row[3] = stopBtn; row[4] = homeBtn;
+    names[0] = @"Back"; names[1] = @"Forward"; names[2] = @"Reload";
+    names[3] = @"Stop"; names[4] = @"Home";
+
+    if (RETRO) {
+        float y = H - 88;   /* the Location row */
+        /* Big icon buttons, Aqua square bezels */
+        for (i = 0; i < 5; i++) {
+            [row[i] setFrame:NSMakeRect(8 + 60 * i, H - 56, 58, 50)];
+            [row[i] setBezelStyle:NSRegularSquareBezelStyle];
+            [row[i] setImage:pf_skin_icon(PF_ICON_BACK + i)];
+            [row[i] setImagePosition:NSImageAbove];
+            [row[i] setTitle:names[i]];
+            [row[i] setFont:[NSFont systemFontOfSize:10]];
+            [row[i] setAutoresizingMask:topLeft];
+            [row[i] setHidden:NO];
+        }
+        [throbber setFrame:NSMakeRect(W - 56, H - 55, 48, 48)];
+        [throbber setAutoresizingMask:topRight];
+        [throbber setHidden:NO];
+        [locLabel setFrame:NSMakeRect(6, y + 4, 66, 18)];
+        [locLabel setAutoresizingMask:topLeft];
+        [locLabel setHidden:NO];
+        [urlField setFrame:NSMakeRect(76, y + 1, W - 76 - 194, 24)];
+        [goBtn setFrame:NSMakeRect(W - 186, y - 1, 50, 28)];
+        [bookmarkBtn setFrame:NSMakeRect(W - 132, y + 1, 26, 24)];
+        [bookmarkMenu setFrame:NSMakeRect(W - 102, y - 1, 92, 28)];
+        top = y - 6;
+        [contentView setBackgroundColor:pf_skin_page_color()];
+        [statusBar setBezeled:YES];
+        [statusBar setBezelStyle:NSTextFieldSquareBezel];
+        [statusBar setDrawsBackground:YES];
+        [statusBar setBackgroundColor:[NSColor controlColor]];
+        [statusBar setTextColor:[NSColor blackColor]];
+    } else {
+        for (i = 0; i < 2; i++) {
+            [row[i] setFrame:NSMakeRect(10 + 34 * i, H - 34, 30, 28)];
+            [row[i] setBezelStyle:NSRoundedBezelStyle];
+            [row[i] setImage:nil];
+            [row[i] setImagePosition:NSNoImage];
+            [row[i] setTitle:i == 0 ? @"<" : @">"];
+            [row[i] setFont:[NSFont systemFontOfSize:13]];
+            [row[i] setAutoresizingMask:topLeft];
+        }
+        [reloadBtn setHidden:YES];
+        [stopBtn setHidden:YES];
+        [homeBtn setHidden:YES];
+        [throbber setHidden:YES];
+        [locLabel setHidden:YES];
+        [urlField setFrame:NSMakeRect(82, H - 32, W - 82 - 194, 24)];
+        [goBtn setFrame:NSMakeRect(W - 186, H - 34, 50, 28)];
+        [bookmarkBtn setFrame:NSMakeRect(W - 132, H - 32, 26, 24)];
+        [bookmarkMenu setFrame:NSMakeRect(W - 102, H - 34, 92, 28)];
+        top = H - 39;
+        [contentView setBackgroundColor:[NSColor whiteColor]];
+        [statusBar setBezeled:NO];
+        [statusBar setDrawsBackground:NO];
+        [statusBar setTextColor:[NSColor grayColor]];
+    }
+    /* The top row stays at the top when the window is made taller. */
+    [urlField setAutoresizingMask:NSViewWidthSizable | NSViewMinYMargin];
+    [goBtn setAutoresizingMask:topRight];
+    [bookmarkBtn setAutoresizingMask:topRight];
+    [bookmarkMenu setAutoresizingMask:topRight];
+    [scrollView setFrame:NSMakeRect(10, 26, W - 20, top - 26)];
+    [statusBar setFrame:NSMakeRect(10, 3, W - 20, RETRO ? 19 : 20)];
+    [self setLoading:currentLoad != NULL];
+    [[window contentView] setNeedsDisplay:YES];
+}
+
+/* The start page (also Home). */
+- (void)showWelcome {
     [contentView setString:
         @"   ____            _        _   _____          \n"
         @"  |  _ \\ ___   ___| | _____| |_|  ___|____  __\n"
@@ -486,8 +649,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
         @"    - View Source (Cmd+U)\n\n"
         @"  Try:  example.com  |  info.cern.ch  |  wttr.in/Paris\n\n"
         @"  github.com/Scottcjn/pocketfox\n"];
-
-    [window makeKeyAndOrderFront:nil];
+    [contentView setFont:[NSFont fontWithName:@"Monaco" size:ZOOM(11)]];
 }
 
 - (void)rebuildBookmarkMenu {
@@ -545,7 +707,10 @@ static NSString *kb(size_t n) {
 }
 
 - (void)setLoading:(BOOL)loading {
-    [goBtn setTitle:loading ? @"Stop" : @"Go"];
+    /* The Classic skin has its own Stop button, so Go stays Go there. */
+    [goBtn setTitle:(loading && !RETRO) ? @"Stop" : @"Go"];
+    [stopBtn setEnabled:loading];
+    [throbber setSpinning:loading && RETRO];
 }
 
 - (void)navigateTo:(NSString *)urlString pushHistory:(BOOL)push {
@@ -583,13 +748,14 @@ static NSString *kb(size_t n) {
 
     /* Back/Forward and re-renders of this page come from the compressed
      * page cache: no network, no TLS, no waiting. */
-    if (!push && (cached = pf_cache_get(url)) != NULL) {
+    if (!push && !skipCache && (cached = pf_cache_get(url)) != NULL) {
         [self setLoading:NO];
         [self showResponse:cached push:NO requested:url note:@"from cache" seconds:0.0];
         http_response_free(cached);
         return;
     }
 
+    skipCache = NO;
     job = (PfLoad *)calloc(1, sizeof(PfLoad));
     if (!job) { [self setStatus:@"Out of memory"]; return; }
     strcpy(job->url, url);
@@ -711,6 +877,15 @@ static NSString *kb(size_t n) {
  * Lucida Grande, the Tiger/Leopard system font, has no italic face. */
 static NSFont *font_for_style(unsigned style) {
     unsigned h = PF_HEADING_LEVEL(style);
+    if (RETRO) {   /* the 90s default: Times for text, Courier for code */
+        static const float rs[7] = { 0, 24, 20, 17, 15, 14, 13 };
+        if (h) return named_font(@"Times-Bold", ZOOM(rs[h]), YES);
+        if (style & PF_MONO)
+            return named_font((style & PF_BOLD) ? @"Courier-Bold" : @"Courier", ZOOM(13),
+                              (style & PF_BOLD) != 0);
+        if (style & PF_BOLD) return named_font(@"Times-Bold", ZOOM(14), YES);
+        return nil;
+    }
     if (h) {
         static const float sizes[7] = { 0, 20, 17, 15, 13, 12, 12 };
         return [NSFont boldSystemFontOfSize:ZOOM(sizes[h])];
@@ -752,7 +927,8 @@ static NSFont *font_for_style(unsigned style) {
         return 0;
     }
 
-    baseAttrs = [NSDictionary dictionaryWithObject:[NSFont systemFontOfSize:ZOOM(12)]
+    baseAttrs = [NSDictionary dictionaryWithObject:RETRO ? named_font(@"Times-Roman", ZOOM(14), NO)
+                                                         : [NSFont systemFontOfSize:ZOOM(12)]
                                             forKey:NSFontAttributeName];
     as = [[NSMutableAttributedString alloc] initWithString:text attributes:baseAttrs];
 
@@ -796,6 +972,18 @@ static NSFont *font_for_style(unsigned style) {
         if (st && ln) {
             size_t k;
             unsigned long textLen = (unsigned long)[text length];
+            NSMutableSet *visited = nil;   /* Classic skin: pages in History show purple */
+            if (RETRO) {
+                size_t hn = pf_history_count(), hi;
+                visited = [NSMutableSet setWithCapacity:hn];
+                for (hi = 0; hi < hn; hi++) {
+                    const char *hu;
+                    NSString *hs;
+                    if (pf_history_get(hi, &hu, NULL, NULL) == 0 &&
+                        (hs = [NSString stringWithUTF8String:hu]) != nil)
+                        [visited addObject:hs];
+                }
+            }
             if (utf8) {
                 pf_page_utf16_ranges(page, st, ln);
             } else {
@@ -823,7 +1011,9 @@ static NSFont *font_for_style(unsigned style) {
                 if (!target) continue;
                 [as addAttributes:[NSDictionary dictionaryWithObjectsAndKeys:
                                       target, NSLinkAttributeName,
-                                      [NSColor blueColor], NSForegroundColorAttributeName,
+                                      !RETRO ? [NSColor blueColor]
+                                      : [visited containsObject:target] ? pf_skin_visited_color()
+                                      : pf_skin_link_color(), NSForegroundColorAttributeName,
                                       [NSNumber numberWithInt:1], NSUnderlineStyleAttributeName,
                                       nil]
                             range:NSMakeRange(st[k], ln[k])];
@@ -1096,7 +1286,7 @@ static NSFont *font_for_style(unsigned style) {
 
 - (void)goAction:(id)sender {
     NSString *urlString;
-    if (currentLoad && sender == goBtn) {   /* the button reads "Stop" */
+    if (currentLoad && sender == goBtn && !RETRO) {   /* the button reads "Stop" */
         [self stopAction:sender];
         return;
     }
@@ -1175,6 +1365,33 @@ static NSFont *font_for_style(unsigned style) {
 
 /* Show the current page again (from the page cache) after a display
  * setting changes. Uses the loaded page, not what is typed in the URL bar. */
+/* Reload: fetch the page again (not from the page cache). */
+- (void)reloadAction:(id)sender {
+    if (!pageURL[0]) return;
+    viewSource = 0;
+    skipCache = YES;
+    [self navigateTo:[NSString stringWithUTF8String:pageURL] pushHistory:NO];
+    skipCache = NO;
+}
+
+/* Home: back to the start page. Any load in progress is dropped. */
+- (void)homeAction:(id)sender {
+    if (currentLoad) {
+        currentLoad->cancel = 1;
+        currentLoad = NULL;
+    }
+    loadGen++;
+    [self setLoading:NO];
+    pageURL[0] = '\0';
+    pageTitle[0] = '\0';
+    [pageForms removeAllObjects];
+    [urlField setStringValue:@""];
+    [window setTitle:@"PocketFox"];
+    [self showWelcome];
+    [self setStatus:@"Ready"];
+    [window makeFirstResponder:urlField];
+}
+
 - (void)rerender {
     NSString *u = pageURL[0] ? [NSString stringWithUTF8String:pageURL] : nil;
     if (!viewSource && u) [self navigateTo:u pushHistory:NO];
@@ -1198,6 +1415,7 @@ static NSFont *font_for_style(unsigned style) {
 - (void)liteModeAction:(id)sender;
 - (void)zoomAction:(id)sender;
 - (void)clearCookiesAction:(id)sender;
+- (void)skinAction:(id)sender;
 - (void)historyItemAction:(id)sender;
 - (void)clearHistoryAction:(id)sender;
 @end
@@ -1213,6 +1431,14 @@ static NSFont *font_for_style(unsigned style) {
     if ([sender respondsToSelector:@selector(setState:)])
         [sender setState:g_readerMode ? NSOnState : NSOffState];
     [PfBrowser rerenderAll];
+}
+
+- (void)skinAction:(id)sender {
+    g_skin = RETRO ? 0 : 1;
+    if ([sender respondsToSelector:@selector(setState:)])
+        [sender setState:RETRO ? NSOnState : NSOffState];
+    [[NSUserDefaults standardUserDefaults] setInteger:g_skin forKey:@"Skin"];
+    [PfBrowser reskinAll];
 }
 
 - (void)liteModeAction:(id)sender {
@@ -1321,6 +1547,10 @@ int main(int argc, char *argv[]) {
         float z = [[NSUserDefaults standardUserDefaults] floatForKey:@"TextZoom"];
         if (z >= 0.8f && z <= 2.05f) g_zoom = z;
     }
+    {   /* Classic skin unless the user turned it off */
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        if ([d objectForKey:@"Skin"]) g_skin = [d integerForKey:@"Skin"] == 0 ? 0 : 1;
+    }
 
     [NSApplication sharedApplication];
 
@@ -1424,6 +1654,14 @@ int main(int argc, char *argv[]) {
             [it setTag:tags[k]];
             [it setTarget:app];
         }
+    }
+    [viewMenu addItem:[NSMenuItem separatorItem]];
+    {
+        NSMenuItem *skinItem = [viewMenu addItemWithTitle:@"Classic Skin"
+                                                   action:@selector(skinAction:)
+                                            keyEquivalent:@""];
+        [skinItem setTarget:app];
+        [skinItem setState:RETRO ? NSOnState : NSOffState];
     }
     [viewMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *cookieItem = [[NSMenuItem alloc]

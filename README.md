@@ -20,7 +20,14 @@ styled text with clickable links, and it uses little memory and CPU.
 
 All screenshots are from a Power Mac G5 running Mac OS X 10.5.9.
 
-Wikipedia, rendered as styled text with clickable links:
+The Classic skin (the default): a 90s browser toolbar inside the Aqua
+window, grey pages in Times, and purple links for pages you have visited.
+The globe in the corner spins while a page loads. View > Classic Skin
+switches to the plain Aqua look; the choice is remembered.
+
+![Classic skin on a Power Mac G5](docs/screens/classic-skin-g5.png)
+
+Wikipedia in the plain skin, rendered as styled text with clickable links:
 
 ![Wikipedia article on a Power Mac G5](docs/screens/wikipedia-g5-after.png)
 
@@ -198,6 +205,8 @@ to build it on the Mac.
 | `pocketfox_tiger_gui.m` | Cocoa browser UI (the main program) |
 | `pocketfox_http.c/.h` | HTTP/HTTPS client: redirects, keep-alive, gzip/deflate, cookies |
 | `pocketfox_cookies.c/.h` | Cookie jar |
+| `pocketfox_history.c/.h` | History menu store (200 pages, 90 days) |
+| `pocketfox_skin.m/.h` | Classic skin artwork: toolbar icons and the loading globe, drawn in code |
 | `pocketfox_cache.c/.h` | Compressed back/forward page cache |
 | `pocketfox_render.c/.h` | HTML to styled text |
 | `pocketfox_ssl_tiger.c`, `pocketfox_ssl.h` | mbedTLS 4.1 wrapper: certificate checks, session resumption |
