@@ -106,12 +106,15 @@ $CC $CFLAGS -std=c99 -c pocketfox_render.c -o pocketfox_render.o
 echo "Compiling pocketfox_skin.m..."
 $CC $CFLAGS -c pocketfox_skin.m -o pocketfox_skin.o
 
+echo "Compiling pocketfox_downloads.m..."
+$CC $CFLAGS -c pocketfox_downloads.m -o pocketfox_downloads.o
+
 echo "Compiling pocketfox_tiger_gui.m..."
 $CC $CFLAGS -c pocketfox_tiger_gui.m -o pocketfox_tiger_gui.o
 
 echo "Linking PocketFox..."
 $CC $ARCH_FLAGS -o PocketFox \
-    pocketfox_tiger_gui.o pocketfox_skin.o pocketfox_http.o pocketfox_cookies.o pocketfox_history.o pocketfox_cache.o pocketfox_render.o pocketfox_ssl_tiger.o \
+    pocketfox_tiger_gui.o pocketfox_skin.o pocketfox_downloads.o pocketfox_http.o pocketfox_cookies.o pocketfox_history.o pocketfox_cache.o pocketfox_render.o pocketfox_ssl_tiger.o \
     $LDFLAGS
 
 echo ""

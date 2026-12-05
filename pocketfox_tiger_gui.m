@@ -27,6 +27,7 @@
 #include "pocketfox_cookies.h"
 #include "pocketfox_history.h"
 #import "pocketfox_skin.h"
+#import "pocketfox_downloads.h"
 
 /* Forward declarations from pocketfox_ssl_tiger.c */
 extern int pocketfox_ssl_init(void);
@@ -229,6 +230,8 @@ typedef struct {
     BOOL          push;
     BOOL          lite;         /* url is a text-only edition we switched to */
     double        started;
+    char         *post;         /* malloc'd form body for a POST, else NULL */
+    size_t        post_len;
     HttpResponse *resp;
 } PfLoad;
 
@@ -273,7 +276,8 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     char          pageTitle[256];
     int           viewSource;
     PfLoad       *currentLoad;  /* the load in progress, or NULL */
-    NSMutableArray *pageForms;  /* NSDictionary per PfForm of the shown page */
+    PfPage       *formPage;     /* the shown page, kept while it has forms (else NULL) */
+    NSMutableArray *formControls; /* the open form panel's controls, by field (NSNull if none) */
     char          pageURL[2048];
     int           loadGen;      /* bumped per navigation; stale results are dropped */
 }
@@ -281,6 +285,8 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
 + (void)refreshAllBookmarkMenus;
 + (void)rerenderAll;
 + (void)reskinAll;
++ (void)saveSession;
++ (BOOL)restoreSession;
 - (NSWindow *)window;
 - (void)applySkin;
 - (void)showWelcome;
@@ -289,6 +295,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
 - (void)logoAction:(id)sender;
 - (void)createUI;
 - (void)navigateTo:(NSString *)url pushHistory:(BOOL)push;
+- (void)navigateTo:(NSString *)url pushHistory:(BOOL)push post:(NSData *)post;
 - (void)goAction:(id)sender;
 - (void)openStartURL:(NSString *)url;
 - (void)backAction:(id)sender;
@@ -300,6 +307,9 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
 - (void)viewSourceAction:(id)sender;
 - (void)openLocationAction:(id)sender;
 - (void)submitForm:(int)idx;
+- (void)runFormPanel:(const PfForm *)f;
+- (void)sendForm:(const PfForm *)f submit:(int)submitIndex;
+- (BOOL)formAction:(const PfForm *)f into:(char *)buf size:(size_t)bufsz;
 - (NSString *)promptWithTitle:(NSString *)title;
 - (void)loadImage:(NSString *)linkValue;
 - (void)imageThread:(NSValue *)v;
@@ -355,6 +365,58 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     return window;
 }
 
+/* Session: the open windows (page and frame), saved at quit and reopened
+ * at the next launch. Back/Forward lists are not kept. Windows are saved
+ * back to front so the front window ends up in front again. */
++ (void)saveSession {
+    NSMutableArray *list = [NSMutableArray array];
+    NSMutableArray *browsers = [NSMutableArray array];
+    NSArray *order = [NSApp orderedWindows];   /* front to back */
+    unsigned k;
+    int i;
+    /* Windows not in the on-screen order (e.g. minimized) go first, at the back. */
+    for (k = 0; k < [g_browsers count]; k++) {
+        PfBrowser *b = [g_browsers objectAtIndex:k];
+        if (![order containsObject:b->window]) [browsers addObject:b];
+    }
+    for (i = (int)[order count] - 1; i >= 0; i--) {
+        id d = [[order objectAtIndex:i] delegate];
+        if ([d isKindOfClass:[PfBrowser class]] && [g_browsers containsObject:d] &&
+            ![browsers containsObject:d])
+            [browsers addObject:d];
+    }
+    for (k = 0; k < [browsers count]; k++) {
+        PfBrowser *b = [browsers objectAtIndex:k];
+        [list addObject:[NSDictionary dictionaryWithObjectsAndKeys:
+                            (b->pageURL[0] ? [NSString stringWithUTF8String:b->pageURL] : @""), @"url",
+                            [b->window stringWithSavedFrame], @"frame", nil]];
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:list forKey:@"Session"];
+}
+
+/* Reopen the saved windows. Returns NO if there was nothing to reopen. */
++ (BOOL)restoreSession {
+    NSArray *list = [[NSUserDefaults standardUserDefaults] arrayForKey:@"Session"];
+    unsigned i, opened = 0;
+    for (i = 0; i < [list count] && i < 20; i++) {
+        NSDictionary *d = [list objectAtIndex:i];
+        NSString *u, *f;
+        PfBrowser *b;
+        if (![d isKindOfClass:[NSDictionary class]]) continue;
+        u = [d objectForKey:@"url"];
+        f = [d objectForKey:@"frame"];
+        if (![u isKindOfClass:[NSString class]] ||
+            !([u hasPrefix:@"http://"] || [u hasPrefix:@"https://"] || [u length] == 0)) continue;
+        b = [PfBrowser openWindowWithURL:[u length] ? u : nil];
+        if ([f isKindOfClass:[NSString class]] && [f length]) {
+            [b->window setFrameFromString:f];
+            [b applySkin];   /* lay out for the restored size */
+        }
+        opened++;
+    }
+    return opened > 0;
+}
+
 /* The window is closing: drop its loads (their threads still hold a
  * reference to this object until they finish; bumping loadGen makes
  * their results be thrown away), then let it go. */
@@ -387,7 +449,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     [throbber release];
     [contentView release];
     [statusBar release];
-    [pageForms release];
+    pf_page_free(formPage);
     [window release];
     [super dealloc];
 }
@@ -397,7 +459,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     history_init(&history);
     pageTitle[0] = '\0';
     viewSource = 0;
-    pageForms = [[NSMutableArray alloc] init];
+    formPage = NULL;
     pageURL[0] = '\0';
 
     /* Create window */
@@ -664,7 +726,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
         @"    - Clickable links, Back/Forward, Bookmarks\n"
         @"    - Stop (Cmd+.) while a page loads\n"
         @"    - View Source (Cmd+U)\n\n"
-        @"  Try:  example.com  |  info.cern.ch  |  wttr.in/Paris\n\n"
+        @"  Try:  example.com  |  http://info.cern.ch  |  wttr.in/Paris\n\n"
         @"  github.com/Scottcjn/pocketfox\n"];
     [contentView setFont:[NSFont fontWithName:@"Monaco" size:ZOOM(11)]];
     {   /* the Elyan Labs beaker logo above the banner */
@@ -747,6 +809,12 @@ static NSString *kb(size_t n) {
 }
 
 - (void)navigateTo:(NSString *)urlString pushHistory:(BOOL)push {
+    [self navigateTo:urlString pushHistory:push post:nil];
+}
+
+/* post: a form body to send as application/x-www-form-urlencoded, or nil
+ * for a normal GET. A POST never comes from or goes into the page cache. */
+- (void)navigateTo:(NSString *)urlString pushHistory:(BOOL)push post:(NSData *)post {
     PfLoad *job;
     HttpResponse *cached;
     const char *url;
@@ -758,7 +826,7 @@ static NSString *kb(size_t n) {
     }
     /* Text-only editions of heavy news sites: CNN's front page is 7 MB,
      * lite.cnn.com 270 KB. */
-    if (g_preferLite) {
+    if (g_preferLite && !post) {
         char litebuf[2048];
         if (pf_lite_rewrite([urlString UTF8String], litebuf, sizeof(litebuf))) {
             NSString *l = [NSString stringWithUTF8String:litebuf];
@@ -781,7 +849,7 @@ static NSString *kb(size_t n) {
 
     /* Back/Forward and re-renders of this page come from the compressed
      * page cache: no network, no TLS, no waiting. */
-    if (!push && !skipCache && (cached = pf_cache_get(url)) != NULL) {
+    if (!post && !push && !skipCache && (cached = pf_cache_get(url)) != NULL) {
         [self setLoading:NO];
         [self showResponse:cached push:NO requested:url note:@"from cache" seconds:0.0];
         http_response_free(cached);
@@ -792,6 +860,13 @@ static NSString *kb(size_t n) {
     job = (PfLoad *)calloc(1, sizeof(PfLoad));
     if (!job) { [self setStatus:@"Out of memory"]; return; }
     strcpy(job->url, url);
+    if (post) {
+        job->post_len = [post length];
+        job->post = (char *)malloc(job->post_len + 1);
+        if (!job->post) { free(job); [self setStatus:@"Out of memory"]; return; }
+        memcpy(job->post, [post bytes], job->post_len);
+        job->post[job->post_len] = '\0';
+    }
     job->gen = loadGen;
     job->push = push;
     job->lite = lite;
@@ -809,23 +884,41 @@ static NSString *kb(size_t n) {
 - (void)loadThread:(NSValue *)v {
     NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
     PfLoad *job = (PfLoad *)[v pointerValue];
-    job->resp = http_fetch_cancellable(job->url, 10, &job->cancel);
+    if (job->post)
+        job->resp = http_post(job->url, 10, &job->cancel, PF_FETCH_PAGE,
+                              "application/x-www-form-urlencoded", job->post, job->post_len);
+    else
+        job->resp = http_fetch_opts(job->url, 10, &job->cancel, PF_FETCH_PAGE);
     [self performSelectorOnMainThread:@selector(loadDone:) withObject:v waitUntilDone:NO];
     [pool release];
 }
 
 - (void)loadDone:(NSValue *)v {
     PfLoad *job = (PfLoad *)[v pointerValue];
-    if (job->gen == loadGen) {             /* still the page the user wants */
+    if (job->gen == loadGen && job->resp && job->resp->not_page) {
+        /* A file, not a page: the Downloads window fetches it again, on
+         * its own connection, resumably. The current page stays. */
+        NSString *u = [NSString stringWithUTF8String:job->resp->final_url];
         currentLoad = NULL;
         [self setLoading:NO];
-        pf_cache_put(job->url, job->resp);   /* keeps 200s only */
+        if (u && !job->post) {
+            [[PfDownloads shared] downloadURL:u headers:job->resp->headers];
+            [self setStatus:[NSString stringWithFormat:@"Downloading %@", [u lastPathComponent]]];
+            [urlField setStringValue:pageURL[0] ? [NSString stringWithUTF8String:pageURL] : @""];
+        } else {
+            [self setStatus:@"The server answered with a file PocketFox cannot show"];
+        }
+    } else if (job->gen == loadGen) {      /* still the page the user wants */
+        currentLoad = NULL;
+        [self setLoading:NO];
+        if (!job->post) pf_cache_put(job->url, job->resp);   /* keeps 200s only; never a POST answer */
         [self showResponse:job->resp push:job->push requested:job->url
                       note:job->lite ? [NSString stringWithFormat:@"text-only edition, %.1f s",
                                                  now_s() - job->started] : nil
                    seconds:now_s() - job->started];
     }
     http_response_free(job->resp);
+    free(job->post);
     free(job);
 }
 
@@ -1032,7 +1125,7 @@ static NSFont *font_for_style(unsigned style) {
                 const char *href = page->links[k].href;
                 size_t fl = strlen(PF_HREF_FORM), il = strlen(PF_HREF_IMAGE);
                 if (strncmp(href, PF_HREF_FORM, fl) == 0) {
-                    snprintf(absurl, sizeof(absurl), "%s", href);     /* index into pageForms */
+                    snprintf(absurl, sizeof(absurl), "%s", href);     /* index into formPage->forms */
                 } else if (strncmp(href, PF_HREF_IMAGE, il) == 0) {
                     char img[2048];
                     if (pf_resolve_url(base, href + il, img, sizeof(img)) != PF_URL_OK) continue;
@@ -1060,21 +1153,12 @@ static NSFont *font_for_style(unsigned style) {
     [[contentView textStorage] setAttributedString:as];
     [as release];
 
-    /* Keep the page's search forms for when one is clicked. */
-    [pageForms removeAllObjects];
+    /* Keep the page while it has forms: a click on one reads its fields. */
     snprintf(pageURL, sizeof(pageURL), "%s", base);
-    {
-        size_t k;
-        for (k = 0; k < page->nforms; k++) {
-            NSString *a = [NSString stringWithUTF8String:page->forms[k].action];
-            NSString *f = [NSString stringWithUTF8String:page->forms[k].field];
-            NSString *h = [NSString stringWithUTF8String:page->forms[k].hidden];
-            [pageForms addObject:[NSDictionary dictionaryWithObjectsAndKeys:
-                                     a ? a : @"", @"action", f ? f : @"", @"field",
-                                     h ? h : @"", @"hidden", nil]];
-        }
-    }
-    pf_page_free(page);
+    pf_page_free(formPage);
+    formPage = NULL;
+    if (page->nforms > 0) formPage = page;
+    else pf_page_free(page);
     return linked;
 }
 
@@ -1151,36 +1235,356 @@ static NSFont *font_for_style(unsigned style) {
     return result;
 }
 
-- (void)submitForm:(int)idx {
-    NSDictionary *f;
-    NSString *text;
-    PfForm form;
-    char action[2048], url[4096];
-
-    if (idx < 0 || idx >= (int)[pageForms count]) return;
-    f = [pageForms objectAtIndex:idx];
-    text = [self promptWithTitle:@"Search this site for:"];
-    if (!text) return;
-    switch (pf_resolve_url(pageURL, [[f objectForKey:@"action"] UTF8String], action, sizeof(action))) {
+/* The form's action as an absolute URL in out, or NO (status set). */
+- (BOOL)formAction:(const PfForm *)f into:(char *)buf size:(size_t)bufsz {
+    switch (pf_resolve_url(pageURL, f->action, buf, bufsz)) {
     case PF_URL_OK:
-        break;
+        return YES;
     case PF_URL_SAME_DOC:      /* action="" : the page itself */
-        snprintf(action, sizeof(action), "%s", pageURL);
-        break;
+        snprintf(buf, bufsz, "%s", pageURL);
+        return YES;
     default:
         [self setStatus:@"This form sends somewhere PocketFox cannot go"];
+        return NO;
+    }
+}
+
+- (void)submitForm:(int)idx {
+    const PfForm *f;
+    char action[2048];
+
+    if (!formPage || idx < 0 || (size_t)idx >= formPage->nforms) return;
+    f = &formPage->forms[idx];
+    if (f->unsupported) {
+        [self setStatus:@"This form uploads files, which PocketFox cannot send"];
         return;
     }
-    form.action = action;
-    form.field = (char *)[[f objectForKey:@"field"] UTF8String];
-    form.hidden = (char *)[[f objectForKey:@"hidden"] UTF8String];
-    if (pf_form_url(action, &form, [text UTF8String], url, sizeof(url)) != 0 ||
-        strlen(url) >= 2048) {
-        [self setStatus:@"Search text too long"];
+    if (f->simple) {           /* a search box: one question, sent as a link */
+        NSString *text = [self promptWithTitle:@"Search this site for:"];
+        char url[4096];
+        if (!text || ![self formAction:f into:action size:sizeof(action)]) return;
+        if (pf_form_url(action, f, [text UTF8String], url, sizeof(url)) != 0 ||
+            strlen(url) >= 2048) {
+            [self setStatus:@"Search text too long"];
+            return;
+        }
+        viewSource = 0;
+        [self navigateTo:[NSString stringWithUTF8String:url] pushHistory:YES];
         return;
+    }
+    [self runFormPanel:f];
+}
+
+/* ---- Full forms: a panel built from the form's fields ---- */
+
+#define FORM_LABEL_W 150.0f
+#define FORM_CTRL_W  300.0f
+#define FORM_TAG_SUBMIT 100    /* + field index; FORM_TAG_SUBMIT - 1 = no named button */
+
+static BOOL field_shown(const PfField *x) {
+    return x->type != PF_FIELD_HIDDEN && x->type != PF_FIELD_SUBMIT;
+}
+
+static NSString *ustr(const char *c) {
+    NSString *s = c ? [NSString stringWithUTF8String:c] : nil;
+    if (!s && c) s = [NSString stringWithCString:c encoding:NSISOLatin1StringEncoding];
+    return s ? s : @"";
+}
+
+static float field_height(const PfField *x) {
+    return x->type == PF_FIELD_TEXTAREA ? 84.0f : 30.0f;
+}
+
+/* Radio buttons in one group (same name) turn each other off. */
+- (void)formRadio:(id)sender {
+    unsigned i;
+    NSString *group = [[sender cell] representedObject];
+    for (i = 0; i < [formControls count]; i++) {
+        id c = [formControls objectAtIndex:i];
+        if (c != sender && [c isKindOfClass:[NSButton class]] &&
+            [[[c cell] representedObject] isEqual:group])
+            [c setState:NSOffState];
+    }
+    [sender setState:NSOnState];
+}
+
+/* A submit (or Cancel) button: required fields must be filled first. */
+- (void)formButton:(id)sender {
+    if ([sender tag] != 0 && formPage) {
+        unsigned i;
+        for (i = 0; i < [formControls count]; i++) {
+            id c = [formControls objectAtIndex:i];
+            if ([c isKindOfClass:[NSTextField class]] &&
+                [[[c cell] representedObject] isEqual:@"required"] &&
+                [[c stringValue] length] == 0) {
+                NSBeep();
+                [[c window] makeFirstResponder:c];
+                return;
+            }
+        }
+    }
+    [NSApp stopModalWithCode:[sender tag]];
+}
+
+- (NSButton *)formPanelButton:(NSString *)title tag:(int)tag {
+    NSButton *b = [[[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 100, 32)] autorelease];
+    [b setTitle:title];
+    [b setBezelStyle:NSRoundedBezelStyle];
+    [b setTag:tag];
+    [b setTarget:self];
+    [b setAction:@selector(formButton:)];
+    [b sizeToFit];
+    if ([b frame].size.width < 92) [b setFrameSize:NSMakeSize(92, 32)];
+    return b;
+}
+
+- (void)runFormPanel:(const PfForm *)f {
+    NSPanel *p;
+    NSView *doc;
+    NSScrollView *sv = nil;
+    NSMutableArray *buttons = [NSMutableArray array];
+    NSTextField *heading;
+    float docH = 0, y, viewH, W = FORM_LABEL_W + FORM_CTRL_W + 40;
+    size_t i, nsubmit = 0;
+    int rc;
+    id first = nil;
+
+    /* A load finishing while the panel is up (performSelectorOnMainThread
+     * runs in modal mode too) would render a new page and free f. Drop it. */
+    if (currentLoad) {
+        currentLoad->cancel = 1;
+        currentLoad = NULL;
+        [self setLoading:NO];
+    }
+    loadGen++;
+
+    for (i = 0; i < f->nfields; i++) {
+        if (field_shown(&f->fields[i])) docH += field_height(&f->fields[i]) + 6;
+        else if (f->fields[i].type == PF_FIELD_SUBMIT) nsubmit++;
+    }
+    docH += 8;
+    viewH = docH > 360 ? 360 : docH;   /* long forms scroll */
+
+    p = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, W, viewH + 100)
+                                   styleMask:NSTitledWindowMask
+                                     backing:NSBackingStoreBuffered defer:NO];
+    [p setTitle:[NSString stringWithFormat:@"%@ - PocketFox", ustr(f->title)]];
+
+    heading = [[[NSTextField alloc] initWithFrame:NSMakeRect(18, viewH + 64, W - 36, 20)] autorelease];
+    [heading setStringValue:[NSString stringWithFormat:@"%@%@", ustr(f->title),
+                                 f->method == PF_FORM_POST ? @"" : @"  (sent as a link)"]];
+    [heading setFont:[NSFont boldSystemFontOfSize:13]];
+    [heading setEditable:NO]; [heading setBezeled:NO]; [heading setDrawsBackground:NO];
+    [[p contentView] addSubview:heading];
+    {   /* where it goes: the user should see the host before sending a password */
+        char action[2048];
+        NSTextField *to = [[[NSTextField alloc] initWithFrame:NSMakeRect(18, viewH + 46, W - 36, 16)] autorelease];
+        if (![self formAction:f into:action size:sizeof(action)]) { [p release]; return; }
+        [to setStringValue:[NSString stringWithFormat:@"Sends to: %s", action]];
+        [to setFont:[NSFont systemFontOfSize:10]];
+        [to setTextColor:strncmp(action, "https://", 8) == 0 ? [NSColor darkGrayColor]
+                                                             : [NSColor redColor]];
+        [[to cell] setLineBreakMode:NSLineBreakByTruncatingMiddle];
+        [to setEditable:NO]; [to setBezeled:NO]; [to setDrawsBackground:NO];
+        [[p contentView] addSubview:to];
+    }
+
+    doc = [[[NSView alloc] initWithFrame:NSMakeRect(0, 0, W - 20, docH)] autorelease];
+    [formControls release];
+    formControls = [[NSMutableArray alloc] init];
+    y = docH - 4;
+    for (i = 0; i < f->nfields; i++) {
+        const PfField *x = &f->fields[i];
+        float h = field_height(x);
+        NSView *ctrl = nil;
+        id store = [NSNull null];
+        if (!field_shown(x)) { [formControls addObject:store]; continue; }
+        y -= h + 6;
+        if (x->type != PF_FIELD_CHECKBOX && x->type != PF_FIELD_RADIO) {
+            NSTextField *l = [[[NSTextField alloc] initWithFrame:
+                                  NSMakeRect(4, y + h - 22, FORM_LABEL_W - 8, 18)] autorelease];
+            NSString *lt = ustr(x->label);
+            if ([lt hasSuffix:@":"]) lt = [lt substringToIndex:[lt length] - 1];   /* page's own colon */
+            [l setStringValue:[NSString stringWithFormat:@"%@%@:", lt, x->required ? @" *" : @""]];
+            [l setAlignment:NSRightTextAlignment];
+            [[l cell] setLineBreakMode:NSLineBreakByTruncatingTail];
+            [l setEditable:NO]; [l setBezeled:NO]; [l setDrawsBackground:NO];
+            [doc addSubview:l];
+        }
+        switch (x->type) {
+        case PF_FIELD_TEXTAREA: {
+            NSScrollView *tsv = [[[NSScrollView alloc] initWithFrame:
+                                     NSMakeRect(FORM_LABEL_W, y, FORM_CTRL_W, h)] autorelease];
+            NSTextView *tv = [[[NSTextView alloc] initWithFrame:
+                                  NSMakeRect(0, 0, FORM_CTRL_W - 16, h)] autorelease];
+            [tsv setHasVerticalScroller:YES];
+            [tsv setBorderType:NSBezelBorder];
+            [tv setString:ustr(x->value)];
+            [tv setRichText:NO];
+            [tv setFont:[NSFont systemFontOfSize:12]];
+            [tsv setDocumentView:tv];
+            ctrl = tsv;
+            store = tv;
+            break;
+        }
+        case PF_FIELD_CHECKBOX:
+        case PF_FIELD_RADIO: {
+            NSButton *b = [[[NSButton alloc] initWithFrame:
+                               NSMakeRect(FORM_LABEL_W, y + 4, FORM_CTRL_W, 22)] autorelease];
+            [b setButtonType:x->type == PF_FIELD_RADIO ? NSRadioButton : NSSwitchButton];
+            [b setTitle:ustr(x->label)];
+            [b setState:x->checked ? NSOnState : NSOffState];
+            if (x->type == PF_FIELD_RADIO) {
+                [[b cell] setRepresentedObject:ustr(x->name)];
+                [b setTarget:self];
+                [b setAction:@selector(formRadio:)];
+            }
+            ctrl = store = b;
+            break;
+        }
+        case PF_FIELD_SELECT: {
+            NSPopUpButton *pop = [[[NSPopUpButton alloc] initWithFrame:
+                                      NSMakeRect(FORM_LABEL_W - 3, y + 1, FORM_CTRL_W + 6, 26)
+                                                    pullsDown:NO] autorelease];
+            size_t k;
+            for (k = 0; k < x->noptions; k++) {
+                /* addItemWithTitle: would merge duplicate titles; keep every option */
+                [[pop menu] addItemWithTitle:ustr(x->options[k]) action:NULL keyEquivalent:@""];
+            }
+            if (x->noptions > 0 && x->checked >= 0 && (size_t)x->checked < x->noptions)
+                [pop selectItemAtIndex:x->checked];
+            ctrl = store = pop;
+            break;
+        }
+        default: {
+            NSTextField *t = x->type == PF_FIELD_PASSWORD
+                ? [[[NSSecureTextField alloc] initWithFrame:NSZeroRect] autorelease]
+                : [[[NSTextField alloc] initWithFrame:NSZeroRect] autorelease];
+            [t setFrame:NSMakeRect(FORM_LABEL_W, y + 3, FORM_CTRL_W, 22)];
+            [t setStringValue:ustr(x->value)];
+            if (x->required) [[t cell] setRepresentedObject:@"required"];
+            ctrl = store = t;
+            break;
+        }
+        }
+        [doc addSubview:ctrl];
+        [formControls addObject:store];
+        if (!first && ([store isKindOfClass:[NSTextField class]] ||
+                       [store isKindOfClass:[NSTextView class]]))
+            first = store;
+    }
+
+    if (docH > viewH) {
+        sv = [[[NSScrollView alloc] initWithFrame:NSMakeRect(10, 56, W - 20, viewH)] autorelease];
+        [sv setHasVerticalScroller:YES];
+        [sv setBorderType:NSNoBorder];
+        [sv setDrawsBackground:NO];
+        [sv setDocumentView:doc];
+        [doc scrollPoint:NSMakePoint(0, docH)];   /* start at the top */
+        [[p contentView] addSubview:sv];
+    } else {
+        [doc setFrameOrigin:NSMakePoint(10, 56)];
+        [[p contentView] addSubview:doc];
+    }
+
+    /* Buttons, right to left: the form's own submit buttons (the first is
+     * the default, as Return does in a browser), then Cancel. */
+    if (nsubmit == 0) {
+        [buttons addObject:[self formPanelButton:@"Submit" tag:FORM_TAG_SUBMIT - 1]];
+    } else {
+        for (i = 0; i < f->nfields && [buttons count] < 4; i++)
+            if (f->fields[i].type == PF_FIELD_SUBMIT)
+                [buttons addObject:[self formPanelButton:ustr(f->fields[i].label)
+                                                     tag:FORM_TAG_SUBMIT + (int)i]];
+    }
+    [[buttons objectAtIndex:0] setKeyEquivalent:@"\r"];
+    [buttons addObject:[self formPanelButton:@"Cancel" tag:0]];
+    [[buttons lastObject] setKeyEquivalent:@"\033"];
+    {
+        float x = W - 12;
+        unsigned b;
+        for (b = 0; b < [buttons count]; b++) {
+            NSButton *bt = [buttons objectAtIndex:b];
+            x -= [bt frame].size.width;
+            [bt setFrameOrigin:NSMakePoint(x, 10)];
+            [[p contentView] addSubview:bt];
+        }
+    }
+
+    /* Tab order, top to bottom, wrapping round: chained by hand, since
+     * the window's own recalculation misses fields inside a scroll view. */
+    {
+        NSView *prev = nil, *head = nil;
+        unsigned k;
+        for (k = 0; k < [formControls count]; k++) {
+            id c = [formControls objectAtIndex:k];
+            if (![c isKindOfClass:[NSView class]]) continue;
+            if (prev) [prev setNextKeyView:c];
+            else head = c;
+            prev = c;
+        }
+        if (prev && head) [prev setNextKeyView:head];
+    }
+    if (first) [p setInitialFirstResponder:first];
+    [p center];
+    rc = [NSApp runModalForWindow:p];
+    [p orderOut:nil];
+    if (rc != 0) [self sendForm:f submit:rc - FORM_TAG_SUBMIT];
+    [formControls release];
+    formControls = nil;
+    [p release];
+}
+
+/* Read the panel's controls back and send the form. */
+- (void)sendForm:(const PfForm *)f submit:(int)submitIndex {
+    const char **values = (const char **)calloc(f->nfields + 1, sizeof(char *));
+    int *checked = (int *)calloc(f->nfields + 1, sizeof(int));
+    size_t i, cap;
+    char action[2048];
+    char *body = NULL;
+
+    if (!values || !checked) goto done;
+    for (i = 0; i < f->nfields && i < [formControls count]; i++) {
+        id c = [formControls objectAtIndex:i];
+        checked[i] = f->fields[i].checked;
+        if ([c isKindOfClass:[NSTextView class]])
+            values[i] = [[c string] UTF8String];
+        else if ([c isKindOfClass:[NSPopUpButton class]])
+            checked[i] = (int)[c indexOfSelectedItem];
+        else if ([c isKindOfClass:[NSButton class]])
+            checked[i] = [c state] == NSOnState;
+        else if ([c isKindOfClass:[NSTextField class]])
+            values[i] = [[c stringValue] UTF8String];
+    }
+    if (submitIndex < 0) submitIndex = -1;
+    if (![self formAction:f into:action size:sizeof(action)]) goto done;
+    for (cap = 16384; cap <= 1048576; cap *= 8) {   /* big textareas need room */
+        free(body);
+        body = (char *)malloc(cap);
+        if (!body) goto done;
+        if (pf_form_encode(f, values, checked, submitIndex, body, cap) == 0) break;
+    }
+    if (cap > 1048576) {
+        [self setStatus:@"Form too large to send"];
+        goto done;
     }
     viewSource = 0;
-    [self navigateTo:[NSString stringWithUTF8String:url] pushHistory:YES];
+    if (f->method == PF_FORM_POST) {
+        [self setStatus:@"Sending form..."];
+        [self navigateTo:[NSString stringWithUTF8String:action] pushHistory:YES
+                    post:[NSData dataWithBytes:body length:strlen(body)]];
+    } else {
+        char url[4096];
+        if (pf_form_get_url(action, body, url, sizeof(url)) != 0 || strlen(url) >= 2048) {
+            [self setStatus:@"Form too long to send as a link"];
+            goto done;
+        }
+        [self navigateTo:[NSString stringWithUTF8String:url] pushHistory:YES];
+    }
+done:
+    free(body);
+    free((void *)values);
+    free(checked);
 }
 
 /* ---- Tap-to-load images ---- */
@@ -1458,7 +1862,8 @@ static NSFont *font_for_style(unsigned style) {
     [self setLoading:NO];
     pageURL[0] = '\0';
     pageTitle[0] = '\0';
-    [pageForms removeAllObjects];
+    pf_page_free(formPage);
+    formPage = NULL;
     [urlField setStringValue:@""];
     [window setTitle:@"PocketFox"];
     [self showWelcome];
@@ -1492,6 +1897,7 @@ static NSFont *font_for_style(unsigned style) {
 - (void)skinAction:(id)sender;
 - (void)historyItemAction:(id)sender;
 - (void)clearHistoryAction:(id)sender;
+- (void)showDownloadsAction:(id)sender;
 @end
 
 @implementation PfAppDelegate
@@ -1541,7 +1947,13 @@ static NSFont *font_for_style(unsigned style) {
     [[g_browsers lastObject] setStatus:@"Cookies cleared"];
 }
 
+- (void)showDownloadsAction:(id)sender {
+    [[PfDownloads shared] showWindow:sender];
+}
+
 - (void)applicationWillTerminate:(NSNotification *)n {
+    [PfBrowser saveSession];
+    [PfDownloads quitting];   /* running downloads pause; their .part files stay */
     http_close_idle();   /* also saves the TLS session cleanly */
     pf_cookies_save([cookie_file() fileSystemRepresentation], time(NULL));
     pf_history_save([history_file() fileSystemRepresentation]);
@@ -1780,6 +2192,24 @@ int main(int argc, char *argv[]) {
     [histMenu setDelegate:app];
     [histMenuItem setSubmenu:histMenu];
 
+    /* Window menu: Downloads (Cmd-Option-L, as in Safari) */
+    {
+        NSMenuItem *winMenuItem = [[NSMenuItem alloc] init];
+        NSMenu *winMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+        NSMenuItem *dl = [[NSMenuItem alloc] initWithTitle:@"Downloads"
+                                                    action:@selector(showDownloadsAction:)
+                                             keyEquivalent:@"l"];
+        [dl setKeyEquivalentModifierMask:NSCommandKeyMask | NSAlternateKeyMask];
+        [dl setTarget:app];
+        [winMenu addItem:dl];
+        [dl release];
+        [winMenuItem setSubmenu:winMenu];
+        [mainMenu addItem:winMenuItem];
+        [NSApp setWindowsMenu:winMenu];   /* Cocoa lists the open windows below */
+        [winMenu release];
+        [winMenuItem release];
+    }
+
     [NSApp setMainMenu:mainMenu];
 
     /* First window, with an optional start page:
@@ -1794,7 +2224,11 @@ int main(int argc, char *argv[]) {
                 break;
             }
         }
-        [PfBrowser openWindowWithURL:start];
+        /* A URL given on the command line wins; else reopen last
+         * session's windows; else one new window. */
+        if (start || ![PfBrowser restoreSession])
+            [PfBrowser openWindowWithURL:start];
+        [PfDownloads launched];   /* downloads cut off by the last Quit carry on */
     }
 
     /* Run */
