@@ -3,6 +3,7 @@
  */
 #import "pocketfox_skin.h"
 #include <math.h>
+#include "pocketfox_logo.h"
 
 static NSColor *rgb(float r, float g, float b) {
     return [NSColor colorWithCalibratedRed:r green:g blue:b alpha:1.0f];
@@ -98,6 +99,16 @@ NSImage *pf_skin_icon(int which) {
         cache[which] = img;   /* kept for the life of the app */
     }
     return cache[which];
+}
+
+NSImage *pf_skin_logo(void) {
+    static NSImage *logo;
+    if (!logo) {
+        NSData *d = [NSData dataWithBytes:pf_logo_png length:sizeof(pf_logo_png)];
+        logo = [[NSImage alloc] initWithData:d];   /* kept for the life of the app */
+        [logo setSize:NSMakeSize(121, 44)];
+    }
+    return logo;
 }
 
 @implementation PfThrobber

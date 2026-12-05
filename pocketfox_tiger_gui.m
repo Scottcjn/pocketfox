@@ -263,6 +263,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     NSButton     *reloadBtn;    /* Classic skin toolbar */
     NSButton     *stopBtn;
     NSButton     *homeBtn;
+    NSButton     *logoBtn;      /* Elyan Labs logo; opens elyanlabs.ai */
     NSTextField  *locLabel;     /* "Location:" */
     PfThrobber   *throbber;
     NSScrollView *scrollView;   /* owned by the window's view tree */
@@ -284,6 +285,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
 - (void)showWelcome;
 - (void)reloadAction:(id)sender;
 - (void)homeAction:(id)sender;
+- (void)logoAction:(id)sender;
 - (void)createUI;
 - (void)navigateTo:(NSString *)url pushHistory:(BOOL)push;
 - (void)goAction:(id)sender;
@@ -379,6 +381,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     [reloadBtn release];
     [stopBtn release];
     [homeBtn release];
+    [logoBtn release];
     [locLabel release];
     [throbber release];
     [contentView release];
@@ -494,6 +497,14 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     [locLabel setFont:[NSFont boldSystemFontOfSize:11]];
     [locLabel setStringValue:@"Location:"];
     [content addSubview:locLabel];
+    logoBtn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 121, 44)];
+    [logoBtn setBordered:NO];
+    [logoBtn setImage:pf_skin_logo()];
+    [logoBtn setImagePosition:NSImageOnly];
+    [logoBtn setTarget:self];
+    [logoBtn setAction:@selector(logoAction:)];
+    [logoBtn setToolTip:@"Elyan Labs - elyanlabs.ai"];
+    [content addSubview:logoBtn];
     throbber = [[PfThrobber alloc] initWithFrame:NSMakeRect(0, 0, 48, 48)];
     [content addSubview:throbber];
 
@@ -577,6 +588,9 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
             [row[i] setHidden:NO];
         }
         [throbber setFrame:NSMakeRect(W - 56, H - 55, 48, 48)];
+        [logoBtn setFrame:NSMakeRect(W - 56 - 10 - 121, H - 53, 121, 44)];
+        [logoBtn setAutoresizingMask:topRight];
+        [logoBtn setHidden:NO];
         [throbber setAutoresizingMask:topRight];
         [throbber setHidden:NO];
         [locLabel setFrame:NSMakeRect(6, y + 4, 66, 18)];
@@ -607,6 +621,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
         [stopBtn setHidden:YES];
         [homeBtn setHidden:YES];
         [throbber setHidden:YES];
+        [logoBtn setHidden:YES];
         [locLabel setHidden:YES];
         [urlField setFrame:NSMakeRect(82, H - 32, W - 82 - 194, 24)];
         [goBtn setFrame:NSMakeRect(W - 186, H - 34, 50, 28)];
@@ -650,6 +665,22 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
         @"  Try:  example.com  |  info.cern.ch  |  wttr.in/Paris\n\n"
         @"  github.com/Scottcjn/pocketfox\n"];
     [contentView setFont:[NSFont fontWithName:@"Monaco" size:ZOOM(11)]];
+    {   /* the Elyan Labs logo above the banner */
+        NSTextAttachment *att = [[NSTextAttachment alloc] init];
+        NSTextAttachmentCell *cell = [[NSTextAttachmentCell alloc] initImageCell:pf_skin_logo()];
+        NSAttributedString *pic;
+        [att setAttachmentCell:cell];
+        [cell release];
+        pic = [NSAttributedString attributedStringWithAttachment:att];
+        [att release];
+        [[contentView textStorage] insertAttributedString:[[[NSAttributedString alloc]
+                                                               initWithString:@"\n\n"] autorelease]
+                                                  atIndex:0];
+        [[contentView textStorage] insertAttributedString:pic atIndex:0];
+        [[contentView textStorage] insertAttributedString:[[[NSAttributedString alloc]
+                                                               initWithString:@"  "] autorelease]
+                                                  atIndex:0];
+    }
 }
 
 - (void)rebuildBookmarkMenu {
@@ -1372,6 +1403,12 @@ static NSFont *font_for_style(unsigned style) {
     skipCache = YES;
     [self navigateTo:[NSString stringWithUTF8String:pageURL] pushHistory:NO];
     skipCache = NO;
+}
+
+/* The logo opens the Elyan Labs site in this window. */
+- (void)logoAction:(id)sender {
+    viewSource = 0;
+    [self navigateTo:@"https://elyanlabs.ai/" pushHistory:YES];
 }
 
 /* Home: back to the start page. Any load in progress is dropped. */
