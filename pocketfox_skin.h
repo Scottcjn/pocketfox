@@ -21,9 +21,10 @@ enum {
  * button is disabled. */
 NSImage *pf_skin_icon(int which);
 
-/* The Elyan Labs logo, 121x44 points (drawn from a 2x bitmap so it stays
- * sharp with bigger text). Decoded once and kept. */
-NSImage *pf_skin_logo(void);
+/* The Elyan Labs beaker logo, decoded once and kept:
+ * the mark alone (48x48 points) and the full logo with its name (160x160). */
+NSImage *pf_skin_logo_mark(void);
+NSImage *pf_skin_logo_full(void);
 
 NSColor *pf_skin_page_color(void);      /* the grey page of a 90s browser */
 NSColor *pf_skin_link_color(void);      /* unvisited link: blue */

@@ -101,14 +101,23 @@ NSImage *pf_skin_icon(int which) {
     return cache[which];
 }
 
-NSImage *pf_skin_logo(void) {
-    static NSImage *logo;
-    if (!logo) {
-        NSData *d = [NSData dataWithBytes:pf_logo_png length:sizeof(pf_logo_png)];
-        logo = [[NSImage alloc] initWithData:d];   /* kept for the life of the app */
-        [logo setSize:NSMakeSize(121, 44)];
-    }
-    return logo;
+static NSImage *embedded_image(const unsigned char *bytes, size_t len, float pts) {
+    NSData *d = [NSData dataWithBytes:bytes length:len];
+    NSImage *img = [[NSImage alloc] initWithData:d];   /* kept for the life of the app */
+    [img setSize:NSMakeSize(pts, pts)];
+    return img;
+}
+
+NSImage *pf_skin_logo_mark(void) {
+    static NSImage *img;
+    if (!img) img = embedded_image(pf_logo_mark, sizeof(pf_logo_mark), 48);
+    return img;
+}
+
+NSImage *pf_skin_logo_full(void) {
+    static NSImage *img;
+    if (!img) img = embedded_image(pf_logo_full, sizeof(pf_logo_full), 160);
+    return img;
 }
 
 @implementation PfThrobber

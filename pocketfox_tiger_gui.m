@@ -497,9 +497,9 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     [locLabel setFont:[NSFont boldSystemFontOfSize:11]];
     [locLabel setStringValue:@"Location:"];
     [content addSubview:locLabel];
-    logoBtn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 121, 44)];
+    logoBtn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 48, 48)];
     [logoBtn setBordered:NO];
-    [logoBtn setImage:pf_skin_logo()];
+    [logoBtn setImage:pf_skin_logo_mark()];
     [logoBtn setImagePosition:NSImageOnly];
     [logoBtn setTarget:self];
     [logoBtn setAction:@selector(logoAction:)];
@@ -588,7 +588,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
             [row[i] setHidden:NO];
         }
         [throbber setFrame:NSMakeRect(W - 56, H - 55, 48, 48)];
-        [logoBtn setFrame:NSMakeRect(W - 56 - 10 - 121, H - 53, 121, 44)];
+        [logoBtn setFrame:NSMakeRect(W - 56 - 6 - 48, H - 55, 48, 48)];
         [logoBtn setAutoresizingMask:topRight];
         [logoBtn setHidden:NO];
         [throbber setAutoresizingMask:topRight];
@@ -665,9 +665,9 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
         @"  Try:  example.com  |  info.cern.ch  |  wttr.in/Paris\n\n"
         @"  github.com/Scottcjn/pocketfox\n"];
     [contentView setFont:[NSFont fontWithName:@"Monaco" size:ZOOM(11)]];
-    {   /* the Elyan Labs logo above the banner */
+    {   /* the Elyan Labs beaker logo above the banner */
         NSTextAttachment *att = [[NSTextAttachment alloc] init];
-        NSTextAttachmentCell *cell = [[NSTextAttachmentCell alloc] initImageCell:pf_skin_logo()];
+        NSTextAttachmentCell *cell = [[NSTextAttachmentCell alloc] initImageCell:pf_skin_logo_full()];
         NSAttributedString *pic;
         [att setAttachmentCell:cell];
         [cell release];
