@@ -308,6 +308,8 @@ int main(void) {
         if (!ok) { fails++; if (pg) printf("        [%s]\n", pg->text); }
         pf_page_free(pg);
     }
+    expect_nlinks("<h2>History<span class=\"mw-editsection\"><span class=\"mw-editsection-bracket\">[</span>"
+                  "<a href=\"/w/index.php?action=edit\">edit</a>]</span></h2>", 0, "MediaWiki [edit] links left out");
     printf("\n%s\n", fails == 0 ? "ALL PASS" : "FAILED");
     return fails ? 1 : 0;
 }

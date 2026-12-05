@@ -544,10 +544,12 @@ static int attr_hidden(const char *a, const char *ae) {
             if (in_list(tok, HID)) return 1;
             /* Closed-until-clicked menus and overlays: without CSS and JS
              * they would show as walls of links (Wikipedia's language list,
-             * cookie banners). Matched as substrings of a class name. */
+             * cookie banners), and MediaWiki's "[edit]" section links. Matched
+             * as substrings of a class name. */
             if (strstr(tok, "dropdown") || strstr(tok, "cookie") ||
                 strstr(tok, "consent") || strstr(tok, "modal") ||
-                strstr(tok, "popover")) return 1;
+                strstr(tok, "popover") ||
+                strstr(tok, "editsection")) return 1;   /* MediaWiki "[edit]" */
             *e = save;
             tok = e;
             while (is_ws(*tok)) tok++;

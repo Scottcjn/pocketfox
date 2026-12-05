@@ -134,29 +134,75 @@ static void bookmarks_load(Bookmarks *bm) {
     fclose(f);
 }
 
-static void bookmarks_save(Bookmarks *bm) {
+/* Write to a temporary file, then rename over the old one: a crash or a
+ * full disk mid-write leaves the previous bookmarks intact. */
+static int bookmarks_save(Bookmarks *bm) {
     char *path = expand_tilde(BOOKMARKS_FILE);
-    FILE *f = fopen(path, "w");
-    free(path);
-    if (!f) return;
-    int i;
-    for (i = 0; i < bm->count; i++) {
+    char tmp[1100];
+    FILE *f;
+    int i, ok;
+    if (!path) return -1;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    f = fopen(tmp, "w");
+    if (!f) { free(path); return -1; }
+    for (i = 0; i < bm->count; i++)
         fprintf(f, "%s\t%s\n", bm->urls[i], bm->titles[i]);
-    }
-    fclose(f);
+    ok = !ferror(f);
+    if (fclose(f) != 0) ok = 0;
+    if (ok && rename(tmp, path) == 0) { free(path); return 0; }
+    unlink(tmp);
+    free(path);
+    return -1;
 }
 
-static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
-    if (bm->count >= MAX_BOOKMARKS) return;
-    strncpy(bm->urls[bm->count], url, 2047);
-    strncpy(bm->titles[bm->count], title[0] ? title : url, 255);
+static int bookmarks_find(const Bookmarks *bm, const char *url) {
+    int i;
+    for (i = 0; i < bm->count; i++)
+        if (strcmp(bm->urls[i], url) == 0) return i;
+    return -1;
+}
+
+/* Copy src into dst (size n) with tabs and line breaks turned into spaces:
+ * the file is one "URL<tab>Title" per line. */
+static void field_copy(char *dst, const char *src, size_t n) {
+    size_t i;
+    for (i = 0; i + 1 < n && src[i]; i++)
+        dst[i] = (src[i] == '\t' || src[i] == '\n' || src[i] == '\r') ? ' ' : src[i];
+    dst[i] = '\0';
+}
+
+/* 1 added, 0 already there, -1 full or URL unusable. */
+static int bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
+    if (!url[0] || strlen(url) >= sizeof(bm->urls[0]) || strpbrk(url, "\t\r\n")) return -1;
+    if (bookmarks_find(bm, url) >= 0) return 0;
+    if (bm->count >= MAX_BOOKMARKS) return -1;
+    field_copy(bm->urls[bm->count], url, sizeof(bm->urls[0]));
+    field_copy(bm->titles[bm->count], title[0] ? title : url, sizeof(bm->titles[0]));
     bm->count++;
     bookmarks_save(bm);
+    return 1;
+}
+
+static int bookmarks_remove(Bookmarks *bm, const char *url) {
+    int i = bookmarks_find(bm, url);
+    if (i < 0) return 0;
+    memmove(bm->urls[i], bm->urls[i + 1], (size_t)(bm->count - i - 1) * sizeof(bm->urls[0]));
+    memmove(bm->titles[i], bm->titles[i + 1], (size_t)(bm->count - i - 1) * sizeof(bm->titles[0]));
+    bm->count--;
+    memset(bm->urls[bm->count], 0, sizeof(bm->urls[0]));
+    memset(bm->titles[bm->count], 0, sizeof(bm->titles[0]));
+    bookmarks_save(bm);
+    return 1;
 }
 
 /* ============================================
  * Application Controller
  * ============================================ */
+
+/* Text size: every page font is a base size times this (View menu,
+ * Cmd-= / Cmd-- / Cmd-0; remembered between runs). */
+static float g_zoom = 1.0f;
+#define ZOOM(pt) ((float)(pt) * g_zoom)
 
 /* One page load running on a background thread. The thread owns nothing
  * here after it hands the job back; the main thread frees it. */
@@ -198,6 +244,9 @@ typedef struct {
 - (void)backAction:(id)sender;
 - (void)forwardAction:(id)sender;
 - (void)addBookmarkAction:(id)sender;
+- (void)removeBookmarkAction:(id)sender;
+- (void)zoomAction:(id)sender;
+- (void)rerender;
 - (void)bookmarkSelected:(id)sender;
 - (void)viewSourceAction:(id)sender;
 - (void)readerModeAction:(id)sender;
@@ -319,7 +368,8 @@ typedef struct {
         initWithFrame:NSMakeRect(0, 0, sz.width, sz.height)];
     [contentView setEditable:NO];
     [contentView setDelegate:self];   /* textView:clickedOnLink:atIndex: */
-    [contentView setFont:[NSFont fontWithName:@"Monaco" size:11]];
+    [contentView setUsesFindPanel:YES];   /* Cmd-F works on the page text */
+    [contentView setFont:[NSFont fontWithName:@"Monaco" size:ZOOM(11)]];
     [contentView setMinSize:NSMakeSize(0, sz.height)];
     [contentView setMaxSize:NSMakeSize(FLT_MAX, FLT_MAX)];
     [contentView setVerticallyResizable:YES];
@@ -548,7 +598,7 @@ static NSString *kb(size_t n) {
                                              encoding:NSISOLatin1StringEncoding];
         if (!displayText) displayText = @"(Could not decode response)";
         [contentView setString:displayText];
-        [contentView setFont:[NSFont fontWithName:@"Monaco" size:11]];
+        [contentView setFont:[NSFont fontWithName:@"Monaco" size:ZOOM(11)]];
     } else {
         nlinks = [self showRenderedHTML:resp->body length:resp->body_len
                                 baseURL:resp->final_url];
@@ -585,15 +635,15 @@ static NSFont *font_for_style(unsigned style) {
     unsigned h = PF_HEADING_LEVEL(style);
     if (h) {
         static const float sizes[7] = { 0, 20, 17, 15, 13, 12, 12 };
-        return [NSFont boldSystemFontOfSize:sizes[h]];
+        return [NSFont boldSystemFontOfSize:ZOOM(sizes[h])];
     }
     if (style & PF_MONO) {
-        NSFont *m = [NSFont fontWithName:@"Monaco" size:11];
+        NSFont *m = [NSFont fontWithName:@"Monaco" size:ZOOM(11)];
         if (m && (style & PF_BOLD))
             m = [[NSFontManager sharedFontManager] convertFont:m toHaveTrait:NSBoldFontMask];
         return m;
     }
-    if (style & PF_BOLD) return [NSFont boldSystemFontOfSize:12];
+    if (style & PF_BOLD) return [NSFont boldSystemFontOfSize:ZOOM(12)];
     return nil;
 }
 
@@ -624,7 +674,7 @@ static NSFont *font_for_style(unsigned style) {
         return 0;
     }
 
-    baseAttrs = [NSDictionary dictionaryWithObject:[NSFont systemFontOfSize:12]
+    baseAttrs = [NSDictionary dictionaryWithObject:[NSFont systemFontOfSize:ZOOM(12)]
                                             forKey:NSFontAttributeName];
     as = [[NSMutableAttributedString alloc] initWithString:text attributes:baseAttrs];
 
@@ -1006,12 +1056,22 @@ static NSFont *font_for_style(unsigned style) {
     }
 }
 
+/* Bookmark the page that is showing (not whatever is typed in the URL bar). */
 - (void)addBookmarkAction:(id)sender {
-    const char *url = [[urlField stringValue] UTF8String];
-    if (url && strlen(url) > 0) {
-        bookmarks_add(&bookmarks, url, pageTitle);
+    int r;
+    if (!pageURL[0]) { [self setStatus:@"No page to bookmark"]; return; }
+    r = bookmarks_add(&bookmarks, pageURL, pageTitle);
+    [self rebuildBookmarkMenu];
+    [self setStatus:r > 0 ? @"Bookmark added" : r == 0 ? @"Already bookmarked"
+                          : @"Bookmarks full (50)"];
+}
+
+- (void)removeBookmarkAction:(id)sender {
+    if (pageURL[0] && bookmarks_remove(&bookmarks, pageURL)) {
         [self rebuildBookmarkMenu];
-        [self setStatus:@"Bookmark added"];
+        [self setStatus:@"Bookmark removed"];
+    } else {
+        [self setStatus:@"This page is not bookmarked"];
     }
 }
 
@@ -1037,8 +1097,28 @@ static NSFont *font_for_style(unsigned style) {
     readerMode = !readerMode;
     if ([sender respondsToSelector:@selector(setState:)])
         [sender setState:readerMode ? NSOnState : NSOffState];
-    if (!viewSource && [[urlField stringValue] length] > 0)
-        [self navigateTo:[urlField stringValue] pushHistory:NO];
+    [self rerender];
+}
+
+/* Show the current page again (from the page cache) after a display
+ * setting changes. Uses the loaded page, not what is typed in the URL bar. */
+- (void)rerender {
+    NSString *u = pageURL[0] ? [NSString stringWithUTF8String:pageURL] : nil;
+    if (!viewSource && u) [self navigateTo:u pushHistory:NO];
+}
+
+- (void)zoomAction:(id)sender {
+    static const float steps[] = { 0.85f, 1.0f, 1.15f, 1.3f, 1.5f, 1.75f, 2.0f };
+    int n = (int)(sizeof(steps) / sizeof(steps[0])), i, cur = 1;
+    int dir = (int)[sender tag];             /* +1 bigger, -1 smaller, 0 actual size */
+    for (i = 0; i < n; i++) if (g_zoom > steps[i] - 0.01f) cur = i;
+    cur = dir == 0 ? 1 : cur + dir;
+    if (cur < 0) cur = 0;
+    if (cur >= n) cur = n - 1;
+    if (steps[cur] == g_zoom) return;
+    g_zoom = steps[cur];
+    [[NSUserDefaults standardUserDefaults] setFloat:g_zoom forKey:@"TextZoom"];
+    [self rerender];
 }
 
 static NSString *cookie_file(void) {
@@ -1086,6 +1166,10 @@ int main(int argc, char *argv[]) {
 
     pocketfox_ssl_init();
     pf_cookies_load([cookie_file() fileSystemRepresentation], time(NULL));
+    {
+        float z = [[NSUserDefaults standardUserDefaults] floatForKey:@"TextZoom"];
+        if (z >= 0.8f && z <= 2.05f) g_zoom = z;
+    }
 
     [NSApplication sharedApplication];
 
@@ -1118,6 +1202,19 @@ int main(int argc, char *argv[]) {
     [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
     [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
     [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    /* NSTextView's own find panel: nil target, so the actions go to the
+     * page text view (or the URL bar's field editor when it has focus). */
+    {
+        NSString *titles[4] = { @"Find...", @"Find Next", @"Find Previous", @"Use Selection for Find" };
+        NSString *keys[4] = { @"f", @"g", @"G", @"e" };
+        int tags[4] = { NSFindPanelActionShowFindPanel, NSFindPanelActionNext,
+                        NSFindPanelActionPrevious, NSFindPanelActionSetFindString };
+        int k;
+        for (k = 0; k < 4; k++)
+            [[editMenu addItemWithTitle:titles[k] action:@selector(performFindPanelAction:)
+                          keyEquivalent:keys[k]] setTag:tags[k]];
+    }
     [editMenuItem setSubmenu:editMenu];
 
     /* View menu */
@@ -1144,6 +1241,18 @@ int main(int argc, char *argv[]) {
     [liteItem setTarget:app];
     [liteItem setState:NSOnState];
     [viewMenu addItem:liteItem];
+    [viewMenu addItem:[NSMenuItem separatorItem]];
+    {
+        NSString *titles[3] = { @"Bigger Text", @"Smaller Text", @"Actual Size" };
+        NSString *keys[3] = { @"=", @"-", @"0" };
+        int tags[3] = { 1, -1, 0 }, k;
+        for (k = 0; k < 3; k++) {
+            NSMenuItem *it = [viewMenu addItemWithTitle:titles[k] action:@selector(zoomAction:)
+                                          keyEquivalent:keys[k]];
+            [it setTag:tags[k]];
+            [it setTarget:app];
+        }
+    }
     [viewMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *cookieItem = [[NSMenuItem alloc]
         initWithTitle:@"Clear Cookies"
@@ -1178,6 +1287,16 @@ int main(int argc, char *argv[]) {
         initWithTitle:@"Stop" action:@selector(stopAction:) keyEquivalent:@"."];
     [stopItem setTarget:app];
     [navMenu addItem:stopItem];
+    [navMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *bmItem = [[NSMenuItem alloc]
+        initWithTitle:@"Bookmark This Page" action:@selector(addBookmarkAction:) keyEquivalent:@"d"];
+    [bmItem setTarget:app];
+    [navMenu addItem:bmItem];
+    NSMenuItem *unbmItem = [[NSMenuItem alloc]
+        initWithTitle:@"Remove Bookmark for This Page" action:@selector(removeBookmarkAction:)
+        keyEquivalent:@""];
+    [unbmItem setTarget:app];
+    [navMenu addItem:unbmItem];
 
     [navMenuItem setSubmenu:navMenu];
 
