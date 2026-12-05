@@ -42,4 +42,16 @@ typedef struct {
 
 int pf_parse_url(const char *url, PfURL *out);
 
+/* Resolve a link or redirect target (ref) against the page URL (base),
+ * following RFC 3986 section 5.2: handles absolute, //host, /path, ?query,
+ * relative paths with ./ and ../, and drops #fragments. Writes an absolute
+ * http(s) URL into out. Returns:
+ *   PF_URL_OK           out holds the URL to fetch
+ *   PF_URL_SAME_DOC     ref is empty or only a #fragment: nothing to fetch
+ *   PF_URL_UNSUPPORTED  not http/https (mailto:, javascript:, ...), or too long */
+#define PF_URL_OK           1
+#define PF_URL_SAME_DOC     2
+#define PF_URL_UNSUPPORTED  0
+int pf_resolve_url(const char *base, const char *ref, char *out, size_t outsz);
+
 #endif /* POCKETFOX_HTTP_H */

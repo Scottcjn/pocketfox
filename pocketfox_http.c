@@ -54,7 +54,7 @@ int pf_parse_url(const char *url, PfURL *out) {
     }
 
     int i = 0;
-    while (*p && *p != '/' && *p != ':' && *p != '?' && i < 255) {
+    while (*p && *p != '/' && *p != ':' && *p != '?' && *p != '#' && i < 255) {
         out->host[i++] = *p++;
     }
     out->host[i] = '\0';
@@ -62,11 +62,20 @@ int pf_parse_url(const char *url, PfURL *out) {
     if (*p == ':') {
         p++;
         out->port = atoi(p);
-        while (*p && *p != '/' && *p != '?') p++;
+        while (*p && *p != '/' && *p != '?' && *p != '#') p++;
     }
 
-    if (*p == '/' || *p == '?') {
+    if (*p == '/') {
         strncpy(out->path, p, sizeof(out->path) - 1);
+    } else if (*p == '?') {
+        /* "host?q" — the request target must still start with '/' */
+        snprintf(out->path, sizeof(out->path), "/%s", p);
+    }
+    /* The fragment (#...) is for the browser, never sent to the server. */
+    {
+        char *hash = strchr(out->path, '#');
+        if (hash) *hash = '\0';
+        if (out->path[0] == '\0') strcpy(out->path, "/");
     }
 
     return strlen(out->host) > 0;
@@ -249,38 +258,133 @@ static char *decode_chunked(const char *data, size_t data_len, size_t *out_len) 
 }
 
 /* ============================================
- * Resolve relative redirect URL
+ * URL resolution (RFC 3986 section 5.2, http/https only)
+ * Used for links and for redirect Location headers.
  * ============================================ */
 
-static void resolve_redirect(const char *base_url, const char *location,
-                             char *resolved, size_t resolved_sz) {
-    if (strncmp(location, "http://", 7) == 0 ||
-        strncmp(location, "https://", 8) == 0) {
-        /* Absolute URL */
-        strncpy(resolved, location, resolved_sz - 1);
-        resolved[resolved_sz - 1] = '\0';
-        return;
+/* RFC 3986 section 5.2.4 remove_dot_segments, written step for step (A-E).
+ * Works on a copy as the input buffer; the result replaces path. */
+static void remove_dot_segments(char *path) {
+    char inbuf[4096], *in = inbuf;
+    size_t o = 0;
+    snprintf(inbuf, sizeof(inbuf), "%s", path);
+    while (*in) {
+        if (strncmp(in, "../", 3) == 0)        in += 3;                     /* A */
+        else if (strncmp(in, "./", 2) == 0)    in += 2;
+        else if (strncmp(in, "/./", 3) == 0)   in += 2;                     /* B: -> "/" */
+        else if (strcmp(in, "/.") == 0)        { in += 1; *in = '/'; in[1] = '\0'; }
+        else if (strncmp(in, "/../", 4) == 0 || strcmp(in, "/..") == 0) {   /* C */
+            if (in[3] == '/') in += 3;
+            else { in += 2; *in = '/'; in[1] = '\0'; }
+            while (o > 0 && path[--o] != '/') { }                           /* drop last segment */
+        }
+        else if (strcmp(in, ".") == 0 || strcmp(in, "..") == 0) in += strlen(in);  /* D */
+        else {                                                              /* E */
+            do { path[o++] = *in++; } while (*in && *in != '/');
+        }
+    }
+    path[o] = '\0';
+}
+
+/* Length of a URI scheme at s ("http" for "http:..."), 0 if none. */
+static size_t scheme_len(const char *s) {
+    size_t n = 0;
+    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z'))) return 0;
+    while (s[n] && s[n] != ':') {
+        char c = s[n];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.')) return 0;
+        n++;
+    }
+    return s[n] == ':' ? n : 0;
+}
+
+int pf_resolve_url(const char *base, const char *ref, char *out, size_t outsz) {
+    char scheme[16], auth[300], path[2048], query[2048], merged[4096];
+    const char *p, *q;
+    size_t n;
+
+    while (*ref == ' ' || *ref == '\t' || *ref == '\n' || *ref == '\r') ref++;
+
+    /* Fragment-only (or empty) reference: same document, nothing to fetch. */
+    if (*ref == '#' || *ref == '\0') return PF_URL_SAME_DOC;
+
+    n = scheme_len(ref);
+    if (n) {
+        if (!((n == 4 && strncasecmp(ref, "http", 4) == 0) ||
+              (n == 5 && strncasecmp(ref, "https", 5) == 0)))
+            return PF_URL_UNSUPPORTED;          /* mailto:, javascript:, ftp:, ... */
+        if (snprintf(merged, sizeof(merged), "%s", ref) >= (int)sizeof(merged))
+            return PF_URL_UNSUPPORTED;                      /* would truncate */
+        goto finish_absolute;
     }
 
-    /* Relative URL — combine with base */
-    PfURL base;
-    pf_parse_url(base_url, &base);
-
-    if (location[0] == '/') {
-        /* Absolute path */
-        snprintf(resolved, resolved_sz, "%s://%s:%d%s",
-                 base.scheme, base.host, base.port, location);
-    } else {
-        /* Relative path (append to directory of current path) */
-        char dir[2048];
-        strncpy(dir, base.path, sizeof(dir) - 1);
-        char *last_slash = strrchr(dir, '/');
-        if (last_slash) *(last_slash + 1) = '\0';
-        else strcpy(dir, "/");
-
-        snprintf(resolved, resolved_sz, "%s://%s:%d%s%s",
-                 base.scheme, base.host, base.port, dir, location);
+    /* Split the base URL into scheme, authority, path, query. */
+    n = scheme_len(base);
+    if (!n || n >= sizeof(scheme) || strncmp(base + n, "://", 3) != 0) return PF_URL_UNSUPPORTED;
+    memcpy(scheme, base, n);
+    scheme[n] = '\0';
+    p = base + n + 3;
+    q = p + strcspn(p, "/?#");
+    n = (size_t)(q - p);
+    if (n >= sizeof(auth)) return PF_URL_UNSUPPORTED;
+    memcpy(auth, p, n);
+    auth[n] = '\0';
+    p = q;
+    n = strcspn(p, "?#");
+    if (n >= sizeof(path)) n = sizeof(path) - 1;
+    memcpy(path, p, n);
+    path[n] = '\0';
+    if (path[0] == '\0') strcpy(path, "/");
+    query[0] = '\0';
+    if (p[n] == '?') {
+        size_t m = strcspn(p + n, "#");
+        if (m >= sizeof(query)) m = sizeof(query) - 1;
+        memcpy(query, p + n, m);
+        query[m] = '\0';
     }
+
+    if (ref[0] == '/' && ref[1] == '/') {
+        if (snprintf(merged, sizeof(merged), "%s:%s", scheme, ref) >= (int)sizeof(merged))  /* //host/path */
+            return PF_URL_UNSUPPORTED;                      /* would truncate */
+        goto finish_absolute;
+    }
+    if (ref[0] == '?') {
+        if (snprintf(merged, sizeof(merged), "%s://%s%s%s", scheme, auth, path, ref) >= (int)sizeof(merged))
+            return PF_URL_UNSUPPORTED;                      /* would truncate */
+        goto finish_absolute;
+    }
+    {
+        /* Path reference: absolute (/x) or relative to the base's folder. */
+        char newpath[4096];
+        const char *refq = ref + strcspn(ref, "?#");
+        size_t rlen = (size_t)(refq - ref);
+        if (ref[0] == '/') {
+            snprintf(newpath, sizeof(newpath), "%.*s", (int)rlen, ref);
+        } else {
+            char *slash = strrchr(path, '/');
+            size_t dlen = slash ? (size_t)(slash - path) + 1 : 1;
+            snprintf(newpath, sizeof(newpath), "%.*s%.*s",
+                     (int)dlen, slash ? path : "/", (int)rlen, ref);
+        }
+        remove_dot_segments(newpath);
+        if (newpath[0] != '/') {
+            memmove(newpath + 1, newpath, strlen(newpath) + 1);
+            newpath[0] = '/';
+        }
+        if (snprintf(merged, sizeof(merged), "%s://%s%s%s", scheme, auth, newpath, refq) >= (int)sizeof(merged))
+            return PF_URL_UNSUPPORTED;                      /* would truncate */
+    }
+
+finish_absolute:
+    /* Drop the fragment: it is never sent to the server. */
+    {
+        char *hash = strchr(merged, '#');
+        if (hash) *hash = '\0';
+    }
+    if (strlen(merged) >= outsz) return PF_URL_UNSUPPORTED;    /* would truncate */
+    strcpy(out, merged);
+    return PF_URL_OK;
 }
 
 /* ============================================
@@ -441,7 +545,12 @@ HttpResponse *http_fetch(const char *url, int max_redirects) {
             extract_header_value(loc, location, sizeof(location));
 
             char resolved[2048];
-            resolve_redirect(current_url, location, resolved, sizeof(resolved));
+            if (pf_resolve_url(current_url, location, resolved, sizeof(resolved)) != PF_URL_OK) {
+                snprintf(resp->error, sizeof(resp->error),
+                         "Redirect %d to an unsupported URL: %.200s", resp->status_code, location);
+                resp->status_code = -1;
+                return resp;
+            }
 
             fprintf(stderr, "[PocketFox] Redirect %d -> %s\n",
                     resp->status_code, resolved);

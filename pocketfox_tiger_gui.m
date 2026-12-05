@@ -6,6 +6,7 @@
  *   - HTTP via plain sockets
  *   - Redirect following (301/302/307)
  *   - Chunked transfer decoding
+ *   - Clickable links (resolved against the page URL, RFC 3986)
  *   - Back/Forward navigation
  *   - Bookmarks
  *   - Status bar with connection info
@@ -14,7 +15,7 @@
  * Build on Tiger:
  *   gcc -arch ppc -O2 -mcpu=7450 -framework Cocoa -DHAVE_MBEDTLS \
  *       -I./mbedtls-2.28.8/include -o PocketFox \
- *       pocketfox_tiger_gui.m pocketfox_http.c pocketfox_ssl_tiger.c \
+ *       pocketfox_tiger_gui.m pocketfox_http.c pocketfox_render.c pocketfox_ssl_tiger.c \
  *       -L./mbedtls-2.28.8/library -lmbedtls -lmbedx509 -lmbedcrypto
  */
 
@@ -181,8 +182,11 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
 - (void)addBookmarkAction:(id)sender;
 - (void)bookmarkSelected:(id)sender;
 - (void)viewSourceAction:(id)sender;
+- (void)rebuildBookmarkMenu;
 - (void)updateNavButtons;
 - (void)setStatus:(NSString *)text;
+- (int)showRenderedHTML:(const char *)body length:(size_t)len baseURL:(const char *)base;
+- (BOOL)textView:(NSTextView *)tv clickedOnLink:(id)link atIndex:(unsigned)charIndex;
 @end
 
 @implementation PocketFoxApp
@@ -277,6 +281,7 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
     contentView = [[NSTextView alloc]
         initWithFrame:NSMakeRect(0, 0, sz.width, sz.height)];
     [contentView setEditable:NO];
+    [contentView setDelegate:self];   /* textView:clickedOnLink:atIndex: */
     [contentView setFont:[NSFont fontWithName:@"Monaco" size:11]];
     [contentView setMinSize:NSMakeSize(0, sz.height)];
     [contentView setMaxSize:NSMakeSize(FLT_MAX, FLT_MAX)];
@@ -315,6 +320,7 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
         @"    - TLS 1.2 (HTTPS) and plain HTTP\n"
         @"    - Redirect following (301/302/307)\n"
         @"    - Chunked transfer decoding\n"
+        @"    - Clickable links\n"
         @"    - Back/Forward navigation\n"
         @"    - Bookmarks\n"
         @"    - View Source (Cmd+U)\n\n"
@@ -395,20 +401,18 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
     }
 
     /* Display content */
-    NSString *displayText;
+    int nlinks = 0;
     if (viewSource) {
-        displayText = [NSString stringWithUTF8String:resp->body];
-    } else {
-        char *stripped = pf_strip_html(resp->body, resp->body_len);
-        displayText = [NSString stringWithUTF8String:stripped];
+        NSString *displayText = [NSString stringWithUTF8String:resp->body];
         if (!displayText)
-            displayText = [NSString stringWithCString:stripped
+            displayText = [NSString stringWithCString:resp->body
                                              encoding:NSISOLatin1StringEncoding];
-        free(stripped);
+        if (!displayText) displayText = @"(Could not decode response)";
+        [contentView setString:displayText];
+    } else {
+        nlinks = [self showRenderedHTML:resp->body length:resp->body_len
+                                baseURL:resp->final_url];
     }
-
-    if (!displayText) displayText = @"(Could not decode response)";
-    [contentView setString:displayText];
     [contentView scrollRangeToVisible:NSMakeRange(0, 0)];
 
     /* Status bar */
@@ -418,6 +422,8 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
                         (unsigned long)resp->body_len];
     if (resp->redirect_count > 0)
         status = [status stringByAppendingFormat:@" | %d redirect(s)", resp->redirect_count];
+    if (nlinks > 0)
+        status = [status stringByAppendingFormat:@" | %d links", nlinks];
     [self setStatus:status];
 
     /* Push to history */
@@ -427,6 +433,89 @@ static void bookmarks_add(Bookmarks *bm, const char *url, const char *title) {
     }
 
     http_response_free(resp);
+}
+
+/* Render HTML into the content view with clickable links. Returns the number
+ * of links made clickable (http/https targets only). */
+- (int)showRenderedHTML:(const char *)body length:(size_t)len baseURL:(const char *)base {
+    PfPage *page = pf_render_page(body, len);
+    NSString *text;
+    BOOL utf8 = YES;
+    NSMutableAttributedString *as;
+    NSDictionary *baseAttrs;
+    int linked = 0;
+
+    if (!page) {
+        [contentView setString:@"(Out of memory while rendering the page)"];
+        return 0;
+    }
+    text = [NSString stringWithUTF8String:page->text];
+    if (!text) {
+        /* Not valid UTF-8: show the bytes as Latin-1, one byte per character,
+         * so link positions are plain byte offsets. */
+        text = [NSString stringWithCString:page->text encoding:NSISOLatin1StringEncoding];
+        utf8 = NO;
+    }
+    if (!text) {
+        pf_page_free(page);
+        [contentView setString:@"(Could not decode response)"];
+        return 0;
+    }
+
+    baseAttrs = [NSDictionary dictionaryWithObject:[NSFont fontWithName:@"Monaco" size:11]
+                                            forKey:NSFontAttributeName];
+    as = [[NSMutableAttributedString alloc] initWithString:text attributes:baseAttrs];
+
+    if (page->nlinks > 0) {
+        unsigned long *st = (unsigned long *)malloc(page->nlinks * sizeof(unsigned long));
+        unsigned long *ln = (unsigned long *)malloc(page->nlinks * sizeof(unsigned long));
+        if (st && ln) {
+            size_t k;
+            unsigned long textLen = (unsigned long)[text length];
+            if (utf8) {
+                pf_page_utf16_ranges(page, st, ln);
+            } else {
+                for (k = 0; k < page->nlinks; k++) {
+                    st[k] = (unsigned long)page->links[k].start;
+                    ln[k] = (unsigned long)(page->links[k].end - page->links[k].start);
+                }
+            }
+            for (k = 0; k < page->nlinks; k++) {
+                char absurl[2048];
+                NSString *target;
+                if (ln[k] == 0 || st[k] + ln[k] > textLen) continue;
+                if (pf_resolve_url(base, page->links[k].href, absurl, sizeof(absurl)) != PF_URL_OK)
+                    continue;   /* #fragment, mailto:, javascript: ... stay plain text */
+                target = [NSString stringWithUTF8String:absurl];
+                if (!target) continue;
+                [as addAttributes:[NSDictionary dictionaryWithObjectsAndKeys:
+                                      target, NSLinkAttributeName,
+                                      [NSColor blueColor], NSForegroundColorAttributeName,
+                                      [NSNumber numberWithInt:1], NSUnderlineStyleAttributeName,
+                                      nil]
+                            range:NSMakeRange(st[k], ln[k])];
+                linked++;
+            }
+        }
+        free(st);
+        free(ln);
+    }
+
+    [[contentView textStorage] setAttributedString:as];
+    [as release];
+    pf_page_free(page);
+    return linked;
+}
+
+/* NSTextView delegate: a link was clicked. The link value is the absolute URL
+ * string set in showRenderedHTML (an NSURL is accepted too). */
+- (BOOL)textView:(NSTextView *)tv clickedOnLink:(id)link atIndex:(unsigned)charIndex {
+    NSString *url = [link isKindOfClass:[NSURL class]] ? [(NSURL *)link absoluteString]
+                                                       : [link description];
+    if (!url || [url length] == 0) return NO;
+    viewSource = 0;
+    [self navigateTo:url pushHistory:YES];
+    return YES;
 }
 
 - (void)goAction:(id)sender {
