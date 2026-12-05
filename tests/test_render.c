@@ -288,7 +288,526 @@ static void test_full_forms(void) {
     }
 }
 
+/* ---- classic layout mode (PF_OPT_LAYOUT) -------------------------------- */
+
+static int utf8_ok(const char *s, size_t n) {
+    const unsigned char *t = (const unsigned char *)s;
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c = t[i];
+        size_t l = c < 0x80 ? 1 : (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3 :
+                   (c >= 0xF0 && c <= 0xF4) ? 4 : 0, q;
+        if (!l || i + l > n) return 0;
+        for (q = 1; q < l; q++) if ((t[i + q] & 0xC0) != 0x80) return 0;
+        if (c == 0xE0 && t[i + 1] < 0xA0) return 0;
+        if (c == 0xED && t[i + 1] >= 0xA0) return 0;
+        if (c == 0xF0 && t[i + 1] < 0x90) return 0;
+        if (c == 0xF4 && t[i + 1] >= 0x90) return 0;
+        i += l;
+    }
+    return 1;
+}
+
+static int para_start(const PfPage *pg, size_t p) { return p == 0 || pg->text[p - 1] == '\n'; }
+
+/* Text span of table t: [first cell start, last cell end); 0 if no cells. */
+static int table_span(const PfPage *pg, int t, size_t *s, size_t *e) {
+    size_t k;
+    int any = 0;
+    for (k = 0; k < pg->ncells; k++)
+        if (pg->cells[k].table == t) {
+            if (!any) *s = pg->cells[k].start;
+            *e = pg->cells[k].end;
+            any = 1;
+        }
+    return any;
+}
+
+/* Every structural promise of layout mode. Returns NULL or what is wrong. */
+static const char *lay_invariants(const PfPage *pg) {
+    size_t n = pg->text_len, k, m;
+    if (strlen(pg->text) > n) return "text longer than text_len";
+    if (!utf8_ok(pg->text, n)) return "text not valid UTF-8";
+    for (k = 0; k < pg->nlinks; k++) {
+        const PfLink *l = &pg->links[k];
+        if (l->start >= l->end || l->end > n) return "link range";
+        if (k && l->start < pg->links[k - 1].end) return "links overlap or out of order";
+    }
+    for (k = 0; k < pg->nspans; k++)
+        if (pg->spans[k].start > pg->spans[k].end || pg->spans[k].end > n) return "span range";
+    for (k = 0; k < pg->nimages; k++) {
+        const PfImage *im = &pg->images[k];
+        if (im->pos + 3 > n || memcmp(pg->text + im->pos, "\xef\xbf\xbc", 3)) return "placeholder bytes";
+        if (k && im->pos < pg->images[k - 1].pos + 3) return "images out of order";
+        if (!im->src || !im->src[0] || !im->alt) return "image src/alt";
+    }
+    for (k = 0; k < pg->naligns; k++) {
+        const PfAlign *a = &pg->aligns[k];
+        if (a->start >= a->end || a->end > n) return "align range";
+        if (!para_start(pg, a->start) || !(a->end == n || pg->text[a->end - 1] == '\n'))
+            return "align not whole paragraphs";
+        for (m = k + 1; m < pg->naligns; m++) {
+            const PfAlign *b = &pg->aligns[m];
+            if (b->start <= a->start && b->end >= a->end && (b->start != a->start || b->end != a->end))
+                return "align after one it is nested in";
+        }
+    }
+    for (k = 0; k < pg->nfonts; k++) {
+        const PfFont *f = &pg->fonts[k];
+        if (f->start >= f->end || f->end > n || f->size < 0 || f->size > 7) return "font range";
+        for (m = k + 1; m < pg->nfonts; m++) {
+            const PfFont *b = &pg->fonts[m];
+            if (b->start <= f->start && b->end >= f->end && (b->start != f->start || b->end != f->end))
+                return "font after one it is nested in";
+        }
+    }
+    for (k = 0; k < pg->ncells; k++) {
+        const PfCell *c = &pg->cells[k];
+        if (c->table < 0 || (size_t)c->table >= pg->ntables) return "cell table index";
+        if (c->start >= c->end || c->end > n || pg->text[c->end - 1] != '\n') return "cell must end with \\n";
+        if (!para_start(pg, c->start)) return "cell not at paragraph start";
+        if (k && c->start < pg->cells[k - 1].start) return "cells not in document order";
+    }
+    for (k = 0; k < pg->ntables; k++) {
+        const PfTable *t = &pg->tables[k];
+        size_t ts = 0, te = 0, prev_end = 0, q;
+        int first = 1;
+        unsigned char *occ;
+        if (!table_span(pg, (int)k, &ts, &te)) return "table without cells";
+        if (t->nrows < 1 || t->ncols < 1) return "table size";
+        if (t->align < 0 || t->align > 2) return "table align";
+        if ((double)t->nrows * t->ncols > 4e6) return "grid too big to check";
+        occ = (unsigned char *)calloc((size_t)t->nrows * (size_t)t->ncols, 1);
+        if (!occ) return "oom";
+        for (m = 0; m < pg->ncells; m++) {
+            const PfCell *c = &pg->cells[m];
+            int rr, cc;
+            if (c->table != (int)k) continue;
+            if (!first && c->start != prev_end) { free(occ); return "table text outside its cells"; }
+            first = 0;
+            prev_end = c->end;
+            if (c->row < 0 || c->col < 0 || c->rowspan < 1 || c->colspan < 1 ||
+                c->row + c->rowspan > t->nrows || c->col + c->colspan > t->ncols) { free(occ); return "cell grid position"; }
+            for (rr = c->row; rr < c->row + c->rowspan; rr++)
+                for (cc = c->col; cc < c->col + c->colspan; cc++) {
+                    if (occ[(size_t)rr * t->ncols + cc]) { free(occ); return "cells overlap in the grid"; }
+                    occ[(size_t)rr * t->ncols + cc] = 1;
+                }
+        }
+        free(occ);
+        if (!para_start(pg, ts)) return "table not at paragraph start";
+        if (t->parent_cell >= (int)pg->ncells) return "parent_cell index";
+        if (t->parent_cell >= 0) {
+            const PfCell *p = &pg->cells[t->parent_cell];
+            if (p->table == (int)k || ts < p->start || te > p->end) return "nested table outside parent cell";
+        }
+        /* any other table overlapping this one must nest properly, in a cell */
+        for (q = 0; q < pg->ntables; q++) {
+            size_t s2, e2;
+            if (q == k || !table_span(pg, (int)q, &s2, &e2)) continue;
+            if (e2 <= ts || s2 >= te) continue;
+            if (s2 >= ts && e2 <= te) {   /* q inside k: inside one cell of k, and parent chain reaches k */
+                int pc = pg->tables[q].parent_cell, ok = 0;
+                while (pc >= 0) {
+                    if (pg->cells[pc].table == (int)k) { ok = s2 >= pg->cells[pc].start && e2 <= pg->cells[pc].end; break; }
+                    pc = pg->tables[pg->cells[pc].table].parent_cell;
+                }
+                /* the same span (a cell holding only a table): either may be the outer one */
+                for (pc = pg->tables[k].parent_cell; !ok && s2 == ts && e2 == te && pc >= 0;
+                     pc = pg->tables[pg->cells[pc].table].parent_cell)
+                    if (pg->cells[pc].table == (int)q) ok = 1;
+                if (!ok) return "nested table not inside a cell of its ancestor";
+            } else if (!(ts >= s2 && te <= e2)) {
+                return "tables partially overlap";
+            }
+        }
+        /* align/font ranges never contain table text, except inside one cell */
+        for (q = 0; q < pg->naligns + pg->nfonts; q++) {
+            size_t rs = q < pg->naligns ? pg->aligns[q].start : pg->fonts[q - pg->naligns].start;
+            size_t re = q < pg->naligns ? pg->aligns[q].end : pg->fonts[q - pg->naligns].end;
+            int inside = 0;
+            if (re <= ts || rs >= te) continue;
+            for (m = 0; m < pg->ncells; m++)
+                if (pg->cells[m].table == (int)k && rs >= pg->cells[m].start && re <= pg->cells[m].end) inside = 1;
+            if (!inside) return "align/font range crosses a table";
+        }
+    }
+    return NULL;
+}
+
+static int ncheck_pages = 0;
+
+/* Render in layout mode and run the invariant checker (len 0: strlen). */
+static PfPage *lay_checked(const char *h, size_t len, const char *label) {
+    PfPage *pg = pf_render_page_opts(h, len ? len : strlen(h), PF_OPT_LAYOUT);
+    const char *why = pg ? lay_invariants(pg) : "NULL page";
+    ncheck_pages++;
+    if (why) {
+        fails++;
+        printf("  FAIL: invariant (%s): %s\n", label, why);
+        if (pg) printf("        text: [%s]\n", pg->text);
+    }
+    return pg;
+}
+
+static const PfCell *find_cell(const PfPage *pg, int table, int row, int col) {
+    size_t k;
+    for (k = 0; pg && k < pg->ncells; k++)
+        if (pg->cells[k].table == table && pg->cells[k].row == row && pg->cells[k].col == col) return &pg->cells[k];
+    return NULL;
+}
+
+static int has_cell(const PfPage *pg, int table, int row, int col) { return find_cell(pg, table, row, col) != NULL; }
+
+/* never NULL: a missing cell is a sentinel that matches no expectation */
+static const PfCell *cell_at(const PfPage *pg, int table, int row, int col) {
+    static PfCell none = { -99, -1, -1, -1, -1, -1, -1, -1, -1, -2, -1, (size_t)-1, (size_t)-1 };
+    const PfCell *c = find_cell(pg, table, row, col);
+    return c ? c : &none;
+}
+
+static int cell_is(const PfPage *pg, const PfCell *c, const char *text) {
+    return c && c->end - c->start == strlen(text) && !memcmp(pg->text + c->start, text, strlen(text));
+}
+
+static int has_text(const PfPage *pg, size_t s, size_t e, const char *t) {
+    return e - s == strlen(t) && !memcmp(pg->text + s, t, e - s);
+}
+
+#define PH "\xef\xbf\xbc"
+
+static void test_layout(void) {
+    PfPage *pg;
+    /* body */
+    pg = lay_checked("<body bgcolor=\"#000000\" text=#ff0000 link=\"ff4c4c\" vlink=Navy "
+                     "background=\"img/s&amp;t.gif\"><body bgcolor=white text=blue>x", 0, "body");
+    check(pg && pg->body.bgcolor == 0x000000 && pg->body.text == 0xff0000 && pg->body.link == 0xff4c4c &&
+          pg->body.vlink == 0x000080 && pg->body.background && !strcmp(pg->body.background, "img/s&t.gif"),
+          "layout: <body> colors (hex, bare hex, named), background decoded; first <body> wins");
+    pf_page_free(pg);
+    pg = lay_checked("<body bgcolor=#abc text=blurple link=\"\" vlink=\"#ff4c4c0\">x", 0, "body2");
+    check(pg && pg->body.bgcolor == 0xaabbcc && pg->body.text == PF_NO_COLOR && pg->body.link == PF_NO_COLOR &&
+          pg->body.vlink == 0xffc400 && !pg->body.background,
+          "layout: #RGB, bad name and empty -> PF_NO_COLOR, lenient legacy hex");
+    pf_page_free(pg);
+    pg = lay_checked("<body bgcolor=chucknorris text=\"#zz\" link=Silver>x", 0, "body3");
+    check(pg && pg->body.bgcolor == PF_NO_COLOR && pg->body.text == 0x000000 && pg->body.link == 0xc0c0c0,
+          "layout: unhashed non-hex name rejected; '#' garbage parsed the legacy way");
+    pf_page_free(pg);
+    pg = page_of("<body bgcolor=red><table><tr><td><img src=a.gif></td></tr></table>");
+    check(pg && pg->body.bgcolor == PF_NO_COLOR && pg->body.text == PF_NO_COLOR && !pg->images &&
+          !pg->nimages && !pg->ntables && !pg->ncells && !pg->naligns && !pg->nfonts && !pg->body.background,
+          "without the flag: no layout data, body colors PF_NO_COLOR");
+    pf_page_free(pg);
+    {   /* reader wins */
+        const char *h = "<main><table><tr><td>a<td>b</table><img src=x.jpg></main>";
+        PfPage *a = pf_render_page_opts(h, strlen(h), PF_OPT_READER);
+        PfPage *b = pf_render_page_opts(h, strlen(h), PF_OPT_READER | PF_OPT_LAYOUT);
+        check(a && b && !strcmp(a->text, b->text) && b->ntables == 0 && b->nimages == 0 && b->nlinks == a->nlinks,
+              "layout ignored together with reader mode");
+        pf_page_free(a); pf_page_free(b);
+    }
+
+    /* images */
+    pg = lay_checked("<p>Go <a href=/home><img src=\"h&amp;1.gif\" width=40 height=30 border=0 alt=Home align=right></a>"
+                     " now <img src=px.gif width=1 height=1><img src=s.gif width=1 height=50%><img alt=nosrc>"
+                     "<a href=/t><img src=t.gif width=1 height=1></a></p>", 0, "images");
+    check(pg && pg->nimages == 2 && !strstr(pg->text, "[image") && !strstr(pg->text, "Home") &&
+          !memcmp(pg->text + pg->images[0].pos, PH, 3) && !strcmp(pg->images[0].src, "h&1.gif") &&
+          !strcmp(pg->images[0].alt, "Home") && pg->images[0].width == 40 && pg->images[0].height == 30 &&
+          pg->images[0].border == 0 && pg->images[0].align == PF_ALIGN_RIGHT &&
+          !strcmp(pg->images[1].src, "s.gif") && pg->images[1].height == 0 && pg->images[1].border == -1 &&
+          !strcmp(pg->images[1].alt, ""),
+          "layout: images become U+FFFC + PfImage; tracking pixel and src-less image left out");
+    check(pg && pg->nlinks >= 1 && !strcmp(pg->links[0].href, "/home") &&
+          pg->links[0].start == pg->images[0].pos && pg->links[0].end == pg->images[0].pos + 3 &&
+          !strstr(pg->text, "[link]") == 0,
+          "layout: image-only link covers exactly its placeholder");
+    check(pg && !strstr(pg->text, "Go [link]") && strncmp(pg->text, "Go " PH " now " PH, 13) == 0,
+          "layout: placeholders inline in the text");
+    pf_page_free(pg);
+    pg = lay_checked("<a href=/x>see <img src=a.gif> here</a>", 0, "imglink");
+    check(pg && pg->nlinks == 1 && has_text(pg, pg->links[0].start, pg->links[0].end, "see " PH " here") &&
+          pg->nimages == 1 && pg->images[0].pos == 4, "layout: link covers text and image");
+    pf_page_free(pg);
+    {
+        char *h = (char *)malloc(320 * 16 + 1);
+        int k;
+        h[0] = '\0';
+        for (k = 0; k < 320; k++) strcat(h, "<img src=i.gif>");
+        pg = lay_checked(h, strlen(h), "imgcap");
+        check(pg && pg->nimages == PF_MAX_IMAGES, "layout: image cap 300");
+        pf_page_free(pg);
+        free(h);
+    }
+
+    /* <br> runs */
+    pg = lay_checked("a<br><br><br><br>b", 0, "br");
+    check(pg && !strcmp(pg->text, "a\n\n\n\nb"), "layout: runs of <br> kept");
+    pf_page_free(pg);
+
+    /* the Space Jam pattern: 5 columns, colspan/rowspan/valign/align */
+    {
+        const char *h =
+            "<body bgcolor=black text=red><center><table width=500 border=0>"
+            "<TR><TD colspan=5 align=right valign=top>\n</td></tr>\n"
+            "<tr><td colspan=2 align=right valign=middle><br><br><br><a href=p1><img src=p1.gif></a></td>"
+            "<td align=center valign=middle><a href=p2><img src=p2.gif></a></td>"
+            "<td align=center valign=top><a href=p3><img src=p3.gif></a></td>"
+            "<td align=center valign=bottom><br><br><a href=p4><img src=p4.gif></a></td></tr>\n"
+            "<tr><td align=middle valign=top><br><br><a href=p5><img src=p5.gif></a></td>"
+            "<td colspan=3 rowspan=2 align=right valign=middle><img src=logo.gif width=272 height=165></td>"
+            "<td align=right valign=bottom><a href=p6><img src=p6.gif></a></td></tr>\n"
+            "<tr><td align=center valign=bottom><a href=p7><img src=p7.gif></a></td>"
+            "<td rowspan=2 align=center valign=top><br><br><a href=p8><img src=p8.gif></a></td></tr>\n"
+            "<tr><td>\n</td><td align=center valign=top><a href=p9><img src=p9.gif></a></td>"
+            "<td align=center valign=bottom><br><br><br><br><a href=p10><img src=p10.gif></a></td>"
+            "<td align=center valign=middle><a href=p11><img src=p11.gif></a></td></tr></table>"
+            "<br><font size=-1>small print</font></center>";
+        const PfCell *c;
+        int ok;
+        pg = lay_checked(h, strlen(h), "spacejam");
+        ok = pg && pg->ntables == 1 && pg->ncells == 14 && pg->tables[0].nrows == 5 && pg->tables[0].ncols == 5 &&
+             pg->tables[0].align == PF_ALIGN_CENTER && pg->tables[0].width == 500 && pg->tables[0].border == 0 &&
+             pg->tables[0].parent_cell == -1 && pg->nimages == 12;
+        check(ok, "space jam: one 5x5 table, 14 cells, 12 images, centered by <center>");
+        c = pg ? cell_at(pg, 0, 0, 0) : NULL;
+        check(c && c->colspan == 5 && c->rowspan == 1 && c->align == PF_ALIGN_RIGHT && c->valign == PF_VALIGN_TOP &&
+              cell_is(pg, c, "\n"), "space jam r0: colspan=5, empty cell is \"\\n\"");
+        c = pg ? cell_at(pg, 0, 1, 0) : NULL;
+        check(c && c->colspan == 2 && cell_is(pg, c, "\n\n\n" PH "\n") && c->valign == PF_VALIGN_MIDDLE,
+              "space jam r1c0: colspan=2, <br> runs stagger the planet");
+        check(pg && has_cell(pg, 0, 1, 2) && cell_at(pg, 0, 1, 3)->valign == PF_VALIGN_TOP &&
+              cell_at(pg, 0, 1, 4)->valign == PF_VALIGN_BOTTOM && cell_is(pg, cell_at(pg, 0, 1, 4), "\n\n" PH "\n"),
+              "space jam r1: c2, c3 top, c4 bottom");
+        c = pg ? cell_at(pg, 0, 2, 1) : NULL;
+        check(pg->nimages == 12 && c->rowspan == 2 && c->colspan == 3 && c->align == PF_ALIGN_RIGHT &&
+              pg->images[5].pos == c->start && pg->images[5].width == 272,
+              "space jam r2: logo cell rowspan=2 colspan=3 at c1");
+        check(pg && cell_at(pg, 0, 2, 0)->align == PF_ALIGN_CENTER && has_cell(pg, 0, 2, 4) &&
+              cell_at(pg, 0, 2, 4)->valign == PF_VALIGN_BOTTOM, "space jam r2: align=middle -> center; c4");
+        c = pg ? cell_at(pg, 0, 3, 4) : NULL;
+        check(pg && has_cell(pg, 0, 3, 0) && c->rowspan == 2 && c->valign == PF_VALIGN_TOP && !has_cell(pg, 0, 3, 1),
+              "space jam r3: rowspan pushes the 2nd cell to c4");
+        check(pg && cell_is(pg, cell_at(pg, 0, 4, 0), "\n") && has_cell(pg, 0, 4, 1) && has_cell(pg, 0, 4, 2) &&
+              has_cell(pg, 0, 4, 3) && !has_cell(pg, 0, 4, 4) && cell_at(pg, 0, 4, 2)->valign == PF_VALIGN_BOTTOM,
+              "space jam r4: four cells at c0..c3, c4 still taken");
+        check(pg && pg->nlinks == 11 && pg->nfonts == 1 && pg->fonts[0].size == 2 &&
+              has_text(pg, pg->fonts[0].start, pg->fonts[0].end, "small print") &&
+              pg->body.bgcolor == 0 && pg->body.text == 0xff0000,
+              "space jam: 11 image links, size -1 font, body colors");
+        pf_page_free(pg);
+    }
+
+    /* occupancy: rowspans from earlier rows push cells right */
+    pg = lay_checked("<table><tr><td rowspan=3>A<td>B<td rowspan=2>C<tr><td>D<td>E<tr><td>F<td>G</table>", 0, "occ");
+    check(pg && pg->ncells == 7 && cell_is(pg, cell_at(pg, 0, 1, 1), "D\n") && cell_is(pg, cell_at(pg, 0, 1, 3), "E\n") &&
+          cell_is(pg, cell_at(pg, 0, 2, 1), "F\n") && cell_is(pg, cell_at(pg, 0, 2, 2), "G\n") &&
+          pg->tables[0].ncols == 4 && pg->tables[0].nrows == 3 && !strcmp(pg->text, "A\nB\nC\nD\nE\nF\nG\n"),
+          "layout: rowspan occupancy pushes later cells right; unclosed td/tr");
+    pf_page_free(pg);
+    pg = lay_checked("<table><tr><td rowspan=0>A<td>B<tr><td>C<tr><td colspan=0>D<td rowspan=9>E</table>", 0, "rs0");
+    check(pg && cell_at(pg, 0, 0, 0)->rowspan == 3 && cell_at(pg, 0, 2, 1)->colspan == 1 &&
+          cell_at(pg, 0, 2, 2)->rowspan == 1 && pg->tables[0].nrows == 3,
+          "layout: rowspan=0 and too-large rowspan stop at the last row; colspan=0 -> 1");
+    pf_page_free(pg);
+    pg = lay_checked("<table><thead><tr><td rowspan=5>H<td>h</thead><tbody><tr><td>b1<td>b2</tbody></table>", 0, "groups");
+    check(pg && cell_at(pg, 0, 0, 0)->rowspan == 1 && cell_is(pg, cell_at(pg, 0, 1, 0), "b1\n"),
+          "layout: rowspans do not cross row groups");
+    pf_page_free(pg);
+    pg = lay_checked("<table><tr><td>a<td rowspan=2>b<tr><td colspan=3>c</table>", 0, "csclamp");
+    check(pg && cell_at(pg, 0, 1, 0)->colspan == 1 && pg->tables[0].ncols == 2,
+          "layout: a colspan stops before a column taken by a rowspan");
+    pf_page_free(pg);
+
+    /* nested */
+    pg = lay_checked("x<table border=1 cellpadding=4 bgcolor=#ccc align=right><tr><th>H<td>"
+                     "<table width=\"80%\"><tr><td>in1<td>in2</table>after</table>y", 0, "nested");
+    {
+        int ok = pg && pg->ntables == 2 && pg->ncells == 4;
+        if (ok) {
+            const PfTable *o = &pg->tables[0], *in = &pg->tables[1];
+            const PfCell *oc = &pg->cells[1];
+            ok = o->parent_cell == -1 && o->border == 1 && o->cellpadding == 4 && o->cellspacing == -1 &&
+                 o->bgcolor == 0xcccccc && o->align == PF_ALIGN_RIGHT && in->width_pct == 80 &&
+                 in->parent_cell == 1 && oc->table == 0 && pg->cells[0].header &&
+                 pg->cells[0].align == PF_ALIGN_CENTER && cell_is(pg, oc, "in1\nin2\nafter\n") &&
+                 pg->cells[2].table == 1 && pg->cells[2].start == oc->start && pg->cells[3].end <= oc->end &&
+                 !strcmp(pg->text, "x\nH\nin1\nin2\nafter\ny");
+        }
+        check(ok, "layout: nested table: parent_cell, ranges nested, th centered, text after starts a paragraph");
+    }
+    pf_page_free(pg);
+
+    /* empty cells, stray text, implicit closes */
+    pg = lay_checked("<table><tr><td></td><td> </td><td><p></p></td></tr></table>", 0, "empty");
+    check(pg && pg->ncells == 3 && cell_is(pg, &pg->cells[0], "\n") && cell_is(pg, &pg->cells[1], "\n") &&
+          cell_is(pg, &pg->cells[2], "\n"), "layout: empty cells are exactly \"\\n\"");
+    pf_page_free(pg);
+    pg = lay_checked("<p>top</p><table>  <tr> <td>a</td> lost <b>bold</b> <td>b</td></tr> tail <a href=/s>stray</a></table>z", 0, "stray");
+    check(pg && pg->ncells == 2 && cell_is(pg, &pg->cells[0], "a\n") && cell_is(pg, &pg->cells[1], "b\n") &&
+          !strcmp(pg->text, "top\n\nlost bold\ntail stray\na\nb\nz") && pg->nlinks == 1 &&
+          has_text(pg, pg->links[0].start, pg->links[0].end, "stray"),
+          "layout: stray text inside <table>/<tr> goes before the table, links follow it");
+    pf_page_free(pg);
+    pg = lay_checked("<table><tr><td>a<table><tr><td>b</table></table>c", 0, "unclosed");
+    check(pg && pg->ntables == 2 && pg->tables[1].parent_cell == 0 && !strcmp(pg->text, "a\nb\nc"),
+          "layout: unclosed tags close like a browser's");
+    pf_page_free(pg);
+    pg = lay_checked("<table><tr><td><font color=red><center>a</td><td>b</font></center></td></table>c", 0, "scope");
+    check(pg && pg->ncells == 2 && cell_is(pg, &pg->cells[1], "b\n") && pg->nfonts == 1 && pg->naligns == 1 &&
+          has_text(pg, pg->fonts[0].start, pg->fonts[0].end, "a"), "layout: end tags do not reach out of a cell");
+    pf_page_free(pg);
+    pg = lay_checked("<table><tr><td>1<td>2</table><table><tr><td>3</table>", 0, "twotables");
+    check(pg && pg->ntables == 2 && !strcmp(pg->text, "1\n2\n3\n"), "layout: adjacent tables");
+    pf_page_free(pg);
+    pg = lay_checked("<table></table><table><caption>Cap</caption><tr><td>x</table>", 0, "caption");
+    check(pg && pg->ntables == 1 && !strcmp(pg->text, "Cap\nx\n"), "layout: empty table omitted; caption before the table");
+    pf_page_free(pg);
+    pg = lay_checked("<a href=/o><table><tr><td><a href=/i>in</a></table>tail</a>", 0, "nestlink");
+    check(pg && pg->nlinks == 1 && !strcmp(pg->links[0].href, "/i"), "layout: link inside a cell inside a link: no overlap");
+    pf_page_free(pg);
+
+    /* <center> / <font> ranges */
+    pg = lay_checked("a<center>b<p align=right>c</p><div align=left>d</div><h1 align=center>e</h1></center>"
+                     "<center><table><tr><td>t</table>u</center>", 0, "align");
+    {
+        int ok = pg && pg->naligns == 5 && pg->ntables == 1 && pg->tables[0].align == PF_ALIGN_CENTER;
+        if (ok) {
+            const PfAlign *A = pg->aligns;
+            ok = A[0].align == PF_ALIGN_CENTER && has_text(pg, A[0].start, A[0].end, "b\n\nc\n\nd\n\ne\n") &&
+                 A[1].align == PF_ALIGN_RIGHT && has_text(pg, A[1].start, A[1].end, "c\n") &&
+                 A[2].align == PF_ALIGN_LEFT && has_text(pg, A[2].start, A[2].end, "d\n") &&
+                 A[3].align == PF_ALIGN_CENTER && has_text(pg, A[3].start, A[3].end, "e\n") &&
+                 has_text(pg, A[4].start, A[4].end, "u\n");
+        }
+        check(ok, "layout: <center>, <p/div/h1 align> ranges, outer first, cut around a table");
+    }
+    pf_page_free(pg);
+    pg = lay_checked("<font color=#ff4c4c size=+2>a<font size=1 color=bogus>b</font><big>c</big></font>"
+                     "<small>d</small><font face=x>e</font><font size=-9>f</font>", 0, "font");
+    {
+        int ok = pg && pg->nfonts == 5;
+        if (ok) {
+            const PfFont *F = pg->fonts;
+            ok = F[0].color == 0xff4c4c && F[0].size == 5 && has_text(pg, F[0].start, F[0].end, "abc") &&
+                 F[1].color == PF_NO_COLOR && F[1].size == 1 && has_text(pg, F[1].start, F[1].end, "b") &&
+                 F[2].size == 6 && has_text(pg, F[2].start, F[2].end, "c") &&
+                 F[3].size == 2 && has_text(pg, F[3].start, F[3].end, "d") && F[4].size == 1;
+        }
+        check(ok, "layout: <font> color/size (+n relative to 3), nesting order, big/small, face-only ignored");
+    }
+    pf_page_free(pg);
+    pg = lay_checked("<font color=red>a<table><tr><td>b</table>c</font>", 0, "fonttable");
+    check(pg && pg->nfonts == 2 && has_text(pg, pg->fonts[0].start, pg->fonts[0].end, "a") &&
+          has_text(pg, pg->fonts[1].start, pg->fonts[1].end, "c"), "layout: fonts do not carry into tables (Netscape)");
+    pf_page_free(pg);
+    pg = lay_checked("<table><tr align=right valign=bottom bgcolor=navy><td>a<td align=left bgcolor=red>b</table>", 0, "trdef");
+    check(pg && pg->cells[0].align == PF_ALIGN_RIGHT && pg->cells[0].valign == PF_VALIGN_BOTTOM &&
+          pg->cells[0].bgcolor == 0x000080 && pg->cells[1].align == PF_ALIGN_LEFT && pg->cells[1].bgcolor == 0xff0000,
+          "layout: <tr align/valign/bgcolor> are cell defaults");
+    pf_page_free(pg);
+
+    /* caps: fall back to flow text */
+    {
+        size_t cap = (PF_MAX_CELLS + 10) * 5 + 64, k;
+        char *h = (char *)malloc(cap);
+        char *w;
+        strcpy(h, "<table><tr><td>a</table><table><tr>");
+        w = h + strlen(h);
+        for (k = 0; k < PF_MAX_CELLS + 5; k++) { memcpy(w, "<td>x", 5); w += 5; }
+        strcpy(w, "</table><table><tr><td>b</table>");
+        pg = lay_checked(h, strlen(h), "cellcap");
+        check(pg && pg->ntables == 2 && pg->ncells == 2 && cell_is(pg, &pg->cells[1], "b\n"),
+              "layout: a table past the cell cap is plain flow text, the others stay");
+        pf_page_free(pg);
+        free(h);
+    }
+    {
+        char *h = (char *)malloc((PF_MAX_TABLES + 10) * 32 + 1);
+        int k;
+        h[0] = '\0';
+        for (k = 0; k < PF_MAX_TABLES + 10; k++) strcat(h, "<table><tr><td>c</table>");
+        pg = lay_checked(h, strlen(h), "tablecap");
+        check(pg && pg->ntables == PF_MAX_TABLES && pg->ncells == PF_MAX_TABLES, "layout: table cap");
+        pf_page_free(pg);
+        free(h);
+    }
+    {   /* deep nesting: deeper tables are flow text inside the innermost tracked cell */
+        char *h = (char *)malloc(60 * 22 + 1);
+        int k;
+        h[0] = '\0';
+        for (k = 0; k < 60; k++) strcat(h, "<table><tr><td>d");
+        pg = lay_checked(h, strlen(h), "deep");
+        check(pg && pg->ntables == 32, "layout: nesting deeper than 32 is flow text");
+        pf_page_free(pg);
+        free(h);
+    }
+
+    /* encoding: not UTF-8 -> Windows-1252 */
+    {
+        const char *h = "<p>caf\xe9 \x93hi\x94 \x81 <a href=/x>go <img src=a.gif alt=\"\xe9t\xe9\"></a> &#xD800;z</p>";
+        pg = lay_checked(h, strlen(h), "latin1");
+        check(pg && utf8_ok(pg->text, pg->text_len) &&
+              strstr(pg->text, "caf\xc3\xa9 \xe2\x80\x9chi\xe2\x80\x9d \xef\xbf\xbd go " PH " \xef\xbf\xbdz") &&
+              pg->nimages == 1 && !memcmp(pg->text + pg->images[0].pos, PH, 3) &&
+              !strcmp(pg->images[0].alt, "\xc3\xa9t\xc3\xa9") && pg->nlinks == 1 &&
+              has_text(pg, pg->links[0].start, pg->links[0].end, "go " PH),
+              "layout: Latin-1/cp1252 page -> valid UTF-8, placeholder and link offsets right");
+        pf_page_free(pg);
+        pg = pf_render_page(h, strlen(h));
+        check(pg && strstr(pg->text, "caf\xe9 \x93hi\x94"), "without the flag: bytes passed through as before");
+        pf_page_free(pg);
+        pg = lay_checked("<p>\xc3\xa9t\xc3\xa9 <img src=b.gif></p>", 0, "utf8");
+        check(pg && !strncmp(pg->text, "\xc3\xa9t\xc3\xa9 " PH, 8), "layout: valid UTF-8 left as is");
+        pf_page_free(pg);
+    }
+    /* forms and spans still work in layout mode */
+    pg = lay_checked("<table><tr><td><form action=/s><input name=q placeholder=Find></form><td><b>bold</b></table>", 0, "forms");
+    check(pg && pg->nforms == 1 && pg->nlinks == 1 && has_text(pg, pg->links[0].start, pg->links[0].end, "[Find ...]") &&
+          pg->nspans >= 1, "layout: forms and spans inside cells");
+    pf_page_free(pg);
+
+    /* fuzz: random tag soup, invariants on every page */
+    {
+        static const char *T[] = {"<table>","</table>","<table border=1 align=center width=50%>","<tr>","</tr>",
+            "<td>","</td>","<td colspan=2 rowspan=3 valign=top align=right>","<th>","</th>","<td rowspan=0>",
+            "<td colspan=0 rowspan=999999>","<tbody>","</tbody>","<thead>","<tfoot>","<caption>","</caption>",
+            "<img src=a.gif>","<img src=b.gif width=1 height=1>","<img src=c.png width=200 alt=\"Cee\">",
+            "<a href=x>","<a href=y>","</a>","<br>","<br><br>","<center>","</center>","<p align=center>","</p>",
+            "<div align=right>","</div>","<font color=red size=+1>","<font color=#ff4c4c size=-1>","</font>",
+            "<big>","</big>","<small>","</small>","<body bgcolor=black text=#f00 background=s.gif>","<b>","</b>",
+            "<h1 align=center>","</h1>","<ul><li>","</ul>","<form>","<input name=q>","</form>","<pre>","</pre>",
+            "text ","  \n ","&amp;","&#x1F600;","&#xD800;","\xc3\xa9","\xe9","\x93","<!--","-->","<script>","</script>",
+            "<","\"","=",">","<nobr>","<td/>","<table/>","<div hidden>","<svg>","</svg>","<select name=s><option>x</select>",
+            "<tr align=right bgcolor=navy>","<a href=z><img src=d.gif></a>","<td><table><tr><td>n</table>"};
+        char buf[4096];
+        int it, bad0 = fails;
+        unsigned seed = 4242;
+        for (it = 0; it < 40000; it++) {
+            size_t n = 0;
+            int k, cnt;
+            PfPage *f;
+            srand(seed++);
+            cnt = rand() % 90;
+            for (k = 0; k < cnt; k++) {
+                const char *t = T[rand() % (int)(sizeof T / sizeof *T)];
+                size_t l = strlen(t);
+                if (n + l >= sizeof buf) break;
+                memcpy(buf + n, t, l);
+                n += l;
+            }
+            f = lay_checked(buf, n, "fuzz");
+            pf_page_free(f);
+            if (fails > bad0) { printf("        input: [%.*s]\n", (int)n, buf); break; }
+        }
+        check(fails == bad0, "layout fuzz: 40000 random tag soups keep every invariant");
+    }
+    printf("  (layout invariants checked on %d pages)\n", ncheck_pages);
+}
+
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
     char title[128];
 
     /* 1. THE bug we fixed: numeric entities used to render '?' */
@@ -548,6 +1067,7 @@ int main(void) {
     expect_nlinks("<a href=/one><img src=/s.jpg alt=\"A woman\"></a><a href=/two>Headline</a>", 2,
                   "different hrefs: both kept");
     test_full_forms();
+    test_layout();
     printf("\n%s\n", fails == 0 ? "ALL PASS" : "FAILED");
     return fails ? 1 : 0;
 }

@@ -34,16 +34,24 @@ typedef struct {
     char  *buf;
     size_t j, cap;
     int    nl;     /* length of the current run of '\n' */
+    int    grow;   /* layout mode: grow the buffer instead of dropping bytes */
+    int    failed; /* growing failed */
 } Out;
 
-static void put(Out *o, unsigned char c) {
-    if (c == '\n') {
-        if (o->nl >= 2) return;
-        o->nl++;
-    } else {
-        o->nl = 0;
+/* Append one byte (no newline-run collapsing). */
+static void put_raw(Out *o, unsigned char c) {
+    o->nl = (c == '\n') ? o->nl + 1 : 0;
+    if (o->j + 1 >= o->cap && o->grow && !o->failed) {
+        size_t nc = o->cap * 2 + 64;
+        char *nb = (char *)realloc(o->buf, nc);
+        if (nb) { o->buf = nb; o->cap = nc; } else o->failed = 1;
     }
     if (o->j + 1 < o->cap) o->buf[o->j++] = (char)c;
+}
+
+static void put(Out *o, unsigned char c) {
+    if (c == '\n' && o->nl >= 2) return;
+    put_raw(o, c);
 }
 
 static void puts_(Out *o, const char *s) { while (*s) put(o, (unsigned char)*s++); }
@@ -517,6 +525,15 @@ static void form_free(PfForm *f) {
 #define E_LINK 8u    /* <a href> */
 #define E_LIST 16u   /* ul/ol/menu */
 #define E_OL   32u
+#define E_TBL  64u   /* layout: a tracked <table> */
+#define E_TGRP 128u  /* layout: its thead/tbody/tfoot */
+#define E_TROW 256u  /* layout: its <tr> */
+#define E_CELL 512u  /* layout: its <td>/<th> */
+#define E_TABLEISH (E_TBL | E_TGRP | E_TROW | E_CELL)
+
+/* Layout range kinds (Elem.kind) */
+#define RK_ALIGN 1
+#define RK_FONT  2
 
 typedef struct {
     char     name[16];
@@ -528,7 +545,54 @@ typedef struct {
     int      had_img;   /* E_LINK: contained an <img> */
     char    *img;       /* E_LINK: PF_HREF_IMAGE + its first image's URL (malloc'd) */
     int      counter;   /* E_OL: last item number */
+    /* layout mode */
+    int      kind;      /* RK_ALIGN / RK_FONT, 0 none */
+    int      alg;       /* RK_ALIGN: PF_ALIGN_* */
+    long     fcolor;    /* RK_FONT */
+    int      fsize;     /* RK_FONT: 1..7, 0 unchanged */
+    size_t   rstart;    /* start of the current piece of its range */
+    int      susp;      /* tracked tables opened inside it and still open */
 } Elem;
+
+/* ---- layout-mode results ------------------------------------------------ */
+
+typedef struct { PfAlign a; int depth; size_t seq; } AlRec;
+typedef struct { PfFont f; int depth; size_t seq; } FoRec;
+
+typedef struct {
+    PfBody   body;
+    PfImage *img;  size_t nimg, cimg;
+    AlRec   *al;   size_t nal,  cal;
+    FoRec   *fo;   size_t nfo,  cfo;
+    PfTable *tb;   size_t ntb,  ctb;
+    unsigned char *tdead;          /* per table: fell back to flow text */
+    PfCell  *ce;   size_t nce,  cce;
+    int      failed;
+} Lay;
+
+#define TMAX       32     /* nested tracked tables; deeper ones are flow text */
+#define MAX_COLS 4096     /* per table, else it falls back to flow text */
+#define MAX_ROT    64     /* stray-text moves per table, else it falls back */
+
+/* An open tracked table. */
+typedef struct {
+    int    idx;               /* index in Lay.tb, -1: not recorded (cap) */
+    int    dead;              /* falls back to flow text: record no more */
+    int    elem, grp_elem, row_elem, cell_elem;   /* Elem depths, -1 none */
+    size_t ts;                /* where its text (first cell) starts */
+    size_t te;                /* where its last closed cell ends (== ts if none) */
+    size_t cs;                /* the open cell's start */
+    int    cell_open, cur_cell;   /* cur_cell: index in Lay.ce, -1 unrecorded */
+    int    cur_align;         /* the open cell's align */
+    int    row_open, cur_row, y, col;
+    int    row_align, row_valign;  /* <tr> defaults, -1 none */
+    long   row_bg;
+    size_t grp_first_cell;
+    size_t ncells0, nlinks0, nspans0, nimg0, nal0, nfo0;   /* counts at open */
+    int    rotations, ncells_rec, maxcol;
+    int   *busy;              /* per column: first row index no longer occupied */
+    int    nbusy;
+} TCtx;
 
 typedef struct {
     Out      o;
@@ -550,7 +614,19 @@ typedef struct {
     const char *html;                  /* the source, for looking ahead past </a> */
     size_t   html_len;
     size_t   after;                    /* just past the </a> being closed; 0 = unknown */
+    int      layout;                   /* PF_OPT_LAYOUT in effect */
+    Lay     *lay;
+    TCtx     t[TMAX];                  /* open tracked tables, innermost last */
+    int      nt;
+    size_t   floor;                    /* end of the last tracked table: never trimmed below */
+    size_t   seq;                      /* range counter (stable sorting) */
 } R;
+
+static void lay_cell_close(R *r);
+static void lay_group_end(R *r, TCtx *T);
+static void lay_table_close(R *r);
+static void lay_range_end(R *r, Elem *e, int depth, size_t end);
+static size_t text_end(const R *r, size_t start);
 
 static int visible(const R *r) {
     return r->skip == 0 && (!r->reader || r->read > 0);
@@ -586,9 +662,19 @@ static void text_str(R *r, const char *s) { while (*s) text_byte(r, (unsigned ch
 /* A line break (para: blank line) at a block boundary. */
 static void block(R *r, int para) {
     if (!visible(r)) return;
-    /* A block at the very start of a table cell (e.g. HN's <center>) does
-     * not break the row; the cell gap still separates it. */
-    if (r->cells_open > 0 && r->o.j == r->cell_start) return;
+    if (r->layout) {
+        if (r->nt > 0) {
+            const TCtx *T = &r->t[r->nt - 1];
+            /* a cell starts a paragraph already; text directly inside a
+             * table (moved before it later) gets no blank lines */
+            if (T->cell_open && r->o.j == T->cs) { r->pending_space = 0; return; }
+            if (!T->cell_open) para = 0;
+        }
+    } else if (r->cells_open > 0 && r->o.j == r->cell_start) {
+        /* A block at the very start of a table cell (e.g. HN's <center>) does
+         * not break the row; the cell gap still separates it. */
+        return;
+    }
     r->pending_space = r->cell_gap = 0;
     if (r->o.j == 0) return;
     if (!last_is_nl(&r->o)) put(&r->o, '\n');
@@ -696,6 +782,10 @@ static void elem_close(R *r, Elem *e) {
     }
     if (e->style && r->spans && e->start != NOSTART && text_end(r, e->start) > e->start)
         spans_add(r->spans, e->start, text_end(r, e->start), e->style);
+    if (e->kind == RK_FONT) {
+        if (e->susp == 0) lay_range_end(r, e, (int)(e - r->st), text_end(r, e->rstart));
+        e->kind = 0;
+    }
     free(e->href);
     free(e->label);
     free(e->img);
@@ -713,16 +803,46 @@ static void pop_to(R *r, int d) {
         if (e->f & E_READ) r->read--;
         if (e->f & E_PRE)  r->pre--;
         if (e->f & E_LIST) r->lists--;
-        if (!strcmp(e->name, "td") || !strcmp(e->name, "th")) r->cells_open--;
+        if (!r->layout && (!strcmp(e->name, "td") || !strcmp(e->name, "th"))) r->cells_open--;
+        if (e->f & E_TABLEISH) {
+            TCtx *T = &r->t[r->nt - 1];
+            if (e->f & E_CELL) lay_cell_close(r);
+            if (e->f & E_TROW) { T->row_open = 0; T->row_elem = -1; }
+            if (e->f & E_TGRP) { T->row_open = 0; lay_group_end(r, T); T->grp_elem = -1; }
+            if (e->f & E_TBL)  lay_table_close(r);
+            continue;
+        }
         para = in_list(e->name, PARA_EL) ||
                ((e->f & E_LIST) && r->lists == 0);
         if (in_list(e->name, BLOCK_EL)) block(r, para);
+        if (e->kind == RK_ALIGN && e->susp == 0) {
+            /* whole paragraphs: through the line break block() just wrote */
+            size_t end = text_end(r, e->rstart);
+            if (end > e->rstart && end < r->o.j) end++;   /* blank lines only: no range */
+            lay_range_end(r, e, r->depth, end);
+        }
     }
 }
 
 static int find_open(const R *r, const char *name) {
     int d;
     for (d = r->depth - 1; d >= 0; d--) if (strcmp(r->st[d].name, name) == 0) return d;
+    return -1;
+}
+
+/* Layout mode: like find_open, but an end tag (or implied end) never
+ * reaches across a tracked table or cell, as in a browser's "table scope":
+ * </font> inside a cell does not close the table around it. */
+static int find_scoped(const R *r, const char *name) {
+    int d, tblpart = !strcmp(name, "td") || !strcmp(name, "th") || !strcmp(name, "tr") ||
+                     !strcmp(name, "tbody") || !strcmp(name, "thead") || !strcmp(name, "tfoot");
+    if (!r->layout) return find_open(r, name);
+    for (d = r->depth - 1; d >= 0; d--) {
+        if (strcmp(r->st[d].name, name) == 0) return d;
+        if (!strcmp(name, "table")) continue;
+        if (r->st[d].f & E_TBL) return -1;
+        if (!tblpart && (r->st[d].f & E_CELL)) return -1;
+    }
     return -1;
 }
 
@@ -1397,16 +1517,611 @@ static int image_url(const char *a, const char *ae, char *url, size_t urlsz) {
     return 1;
 }
 
+/* ---- classic layout (PF_OPT_LAYOUT) ------------------------------------- */
+
+/* Make room for element n of a growable array; returns the (possibly moved)
+ * array, or NULL (old array intact) on allocation failure. */
+static void *grow_arr(void *v, size_t *cap, size_t n, size_t sz) {
+    size_t nc;
+    void *nv;
+    if (n < *cap) return v;
+    nc = *cap ? *cap * 2 : 16;
+    nv = realloc(v, nc * sz);
+    if (nv) *cap = nc;
+    return nv;
+}
+
+static const struct { const char *name; long rgb; } COLOR_NAMES[] = {
+    /* the 16 HTML 3.2 colors */
+    { "black", 0x000000L }, { "silver", 0xC0C0C0L }, { "gray", 0x808080L },
+    { "white", 0xFFFFFFL }, { "maroon", 0x800000L }, { "red", 0xFF0000L },
+    { "purple", 0x800080L }, { "fuchsia", 0xFF00FFL }, { "green", 0x008000L },
+    { "lime", 0x00FF00L }, { "olive", 0x808000L }, { "yellow", 0xFFFF00L },
+    { "navy", 0x000080L }, { "blue", 0x0000FFL }, { "teal", 0x008080L },
+    { "aqua", 0x00FFFFL },
+    /* common X11 names */
+    { "grey", 0x808080L }, { "cyan", 0x00FFFFL }, { "magenta", 0xFF00FFL },
+    { "orange", 0xFFA500L }, { "pink", 0xFFC0CBL }, { "brown", 0xA52A2AL },
+    { "gold", 0xFFD700L }, { "violet", 0xEE82EEL }, { "indigo", 0x4B0082L },
+    { "beige", 0xF5F5DCL }, { "tan", 0xD2B48CL }, { "khaki", 0xF0E68CL },
+    { "coral", 0xFF7F50L }, { "salmon", 0xFA8072L }, { "crimson", 0xDC143CL },
+    { "ivory", 0xFFFFF0L }, { "lavender", 0xE6E6FAL }, { "wheat", 0xF5DEB3L },
+    { "chocolate", 0xD2691EL }, { "goldenrod", 0xDAA520L }, { "firebrick", 0xB22222L },
+    { "turquoise", 0x40E0D0L }, { "orchid", 0xDA70D6L }, { "plum", 0xDDA0DDL },
+    { "darkblue", 0x00008BL }, { "darkred", 0x8B0000L }, { "darkgreen", 0x006400L },
+    { "darkgray", 0xA9A9A9L }, { "darkgrey", 0xA9A9A9L }, { "darkorange", 0xFF8C00L },
+    { "lightblue", 0xADD8E6L }, { "lightgray", 0xD3D3D3L }, { "lightgrey", 0xD3D3D3L },
+    { "lightgreen", 0x90EE90L }, { "lightyellow", 0xFFFFE0L }, { "skyblue", 0x87CEEBL },
+    { "steelblue", 0x4682B4L }, { "royalblue", 0x4169E1L }, { "midnightblue", 0x191970L },
+    { "forestgreen", 0x228B22L }, { "seagreen", 0x2E8B57L }, { "slategray", 0x708090L },
+    { "whitesmoke", 0xF5F5F5L }, { "gainsboro", 0xDCDCDCL }, { "hotpink", 0xFF69B4L },
+    { "deeppink", 0xFF1493L }, { "limegreen", 0x32CD32L }, { "dodgerblue", 0x1E90FFL },
+    { NULL, 0 }
+};
+
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* A color attribute value: a name, #RGB, RRGGBB / #RRGGBB, and, for other
+ * '#'-prefixed or all-hex values, the browsers' (Netscape's) lenient legacy
+ * algorithm ("#ff4c4c0" and "#f0f0f" still give a color). Anything else
+ * ("blurple", "rgb(1,2,3)", "", "transparent") is PF_NO_COLOR. */
+static long parse_color(const char *v) {
+    char s[132], comp[3][44];
+    size_t n = 0, len, k;
+    int i, allhex = 1, hash = (v[0] == '#');
+    const char *p = v + hash;
+    for (i = 0; COLOR_NAMES[i].name; i++)
+        if (!strcasecmp(v, COLOR_NAMES[i].name)) return COLOR_NAMES[i].rgb;
+    if (!*p) return PF_NO_COLOR;
+    for (k = 0; p[k]; k++) if (hexval(p[k]) < 0) allhex = 0;
+    if (!hash && !allhex) return PF_NO_COLOR;
+    if (k == 3 && allhex && hash)
+        return (long)(hexval(p[0]) * 17) << 16 | (long)(hexval(p[1]) * 17) << 8 | (hexval(p[2]) * 17);
+    for (; *p && n < 128; p++) s[n++] = hexval(*p) >= 0 ? *p : '0';
+    while (n == 0 || n % 3) s[n++] = '0';
+    len = n / 3;
+    for (i = 0; i < 3; i++) {
+        size_t off = len > 8 ? len - 8 : 0;
+        memcpy(comp[i], s + (size_t)i * len + off, len - off);
+        comp[i][len - off] = '\0';
+    }
+    if (len > 8) len = 8;
+    {
+        size_t skip = 0;
+        while (len - skip > 2 && comp[0][skip] == '0' && comp[1][skip] == '0' && comp[2][skip] == '0')
+            skip++;
+        {
+            long rgb = 0;
+            for (i = 0; i < 3; i++) {
+                const char *c = comp[i] + skip;
+                int hi = hexval(c[0]), lo = (len - skip >= 2) ? hexval(c[1]) : -1;
+                rgb = (rgb << 8) | (lo >= 0 ? hi * 16 + lo : hi);
+            }
+            return rgb;
+        }
+    }
+}
+
+static long attr_color(const char *a, const char *ae, const char *name) {
+    char v[160];
+    if (!get_attr(a, ae, name, v, sizeof(v))) return PF_NO_COLOR;
+    return parse_color(v);
+}
+
+/* A length attribute (width="488", width="50%"). Returns 1 if present; sets
+ * *px or *pct (the other 0); garbage gives 0 for both. */
+static int attr_len(const char *a, const char *ae, const char *name, int *px, int *pct) {
+    char v[64], *end;
+    long n;
+    *px = *pct = 0;
+    if (!get_attr(a, ae, name, v, sizeof(v))) return 0;
+    n = strtol(v, &end, 10);
+    if (end == v || n < 0) return 1;
+    if (n > 100000) n = 100000;
+    while (*end == ' ') end++;
+    if (*end == '%') *pct = (int)n; else *px = (int)n;
+    return 1;
+}
+
+/* An integer attribute: -1 if absent, bare_val if present but not a number. */
+static int attr_int(const char *a, const char *ae, const char *name, int bare_val) {
+    char v[64], *end;
+    long n;
+    if (!get_attr(a, ae, name, v, sizeof(v))) return -1;
+    n = strtol(v, &end, 10);
+    if (end == v || n < 0) return bare_val;
+    return n > 100000 ? 100000 : (int)n;
+}
+
+static int parse_align(const char *v, int dflt) {
+    if (!strcasecmp(v, "center") || !strcasecmp(v, "middle")) return PF_ALIGN_CENTER;
+    if (!strcasecmp(v, "right")) return PF_ALIGN_RIGHT;
+    if (!strcasecmp(v, "left") || !strcasecmp(v, "justify")) return PF_ALIGN_LEFT;
+    return dflt;
+}
+
+static int attr_align(const char *a, const char *ae, int dflt) {
+    char v[32];
+    return get_attr(a, ae, "align", v, sizeof(v)) ? parse_align(v, dflt) : dflt;
+}
+
+static int attr_valign(const char *a, const char *ae, int dflt) {
+    char v[32];
+    if (!get_attr(a, ae, "valign", v, sizeof(v))) return dflt;
+    if (!strcasecmp(v, "top") || !strcasecmp(v, "baseline")) return PF_VALIGN_TOP;
+    if (!strcasecmp(v, "bottom")) return PF_VALIGN_BOTTOM;
+    if (!strcasecmp(v, "middle") || !strcasecmp(v, "center")) return PF_VALIGN_MIDDLE;
+    return dflt;
+}
+
+/* End the current piece [e->rstart, end) of an align/font element's range. */
+static void lay_range_end(R *r, Elem *e, int depth, size_t end) {
+    Lay *L = r->lay;
+    if (!L || L->failed || end <= e->rstart || e->rstart == NOSTART) return;
+    if (e->kind == RK_ALIGN) {
+        AlRec *nv = (AlRec *)grow_arr(L->al, &L->cal, L->nal, sizeof(AlRec));
+        if (!nv) { L->failed = 1; return; }
+        L->al = nv;
+        nv[L->nal].a.start = e->rstart;
+        nv[L->nal].a.end = end;
+        nv[L->nal].a.align = e->alg;
+        nv[L->nal].depth = depth;
+        nv[L->nal].seq = r->seq++;
+        L->nal++;
+    } else if (e->kind == RK_FONT) {
+        FoRec *nv = (FoRec *)grow_arr(L->fo, &L->cfo, L->nfo, sizeof(FoRec));
+        if (!nv) { L->failed = 1; return; }
+        L->fo = nv;
+        nv[L->nfo].f.start = e->rstart;
+        nv[L->nfo].f.end = end;
+        nv[L->nfo].f.color = e->fcolor;
+        nv[L->nfo].f.size = e->fsize;
+        nv[L->nfo].depth = depth;
+        nv[L->nfo].seq = r->seq++;
+        L->nfo++;
+    }
+}
+
+/* Rewrite every recorded offset after the text [a,b) (cells so far) and
+ * [b,c) (stray text) swapped places. */
+static size_t map_start(size_t x, size_t a, size_t b, size_t c) {
+    if (x >= a && x < b) return x + (c - b);
+    if (x >= b && x < c) return x - (b - a);
+    return x;
+}
+static size_t map_end(size_t y, size_t a, size_t b, size_t c) {
+    if (y > a && y <= b) return y + (c - b);
+    if (y > b && y <= c) return y - (b - a);
+    return y;
+}
+
+static void lay_rotate(R *r, TCtx *T, size_t a, size_t b, size_t c) {
+    Lay *L = r->lay;
+    size_t k;
+    int d;
+    char *tmp;
+    if (a == b || b == c) return;
+    tmp = (char *)malloc(b - a);
+    if (!tmp) { T->dead = 1; return; }     /* leave it in place; the table falls back */
+    memcpy(tmp, r->o.buf + a, b - a);
+    memmove(r->o.buf + a, r->o.buf + b, c - b);
+    memcpy(r->o.buf + a + (c - b), tmp, b - a);
+    free(tmp);
+#define MAP_RANGE(s_, e_) do { size_t s0 = map_start((s_), a, b, c), e0 = map_end((e_), a, b, c); \
+        (s_) = s0; (e_) = e0 < s0 ? s0 : e0; } while (0)
+    for (k = T->nlinks0; r->links && k < r->links->n; k++) MAP_RANGE(r->links->v[k].start, r->links->v[k].end);
+    for (k = T->nspans0; r->spans && k < r->spans->n; k++) MAP_RANGE(r->spans->v[k].start, r->spans->v[k].end);
+    for (k = T->nimg0; k < L->nimg; k++) L->img[k].pos = map_start(L->img[k].pos, a, b, c);
+    for (k = T->nal0; k < L->nal; k++) MAP_RANGE(L->al[k].a.start, L->al[k].a.end);
+    for (k = T->nfo0; k < L->nfo; k++) MAP_RANGE(L->fo[k].f.start, L->fo[k].f.end);
+    for (k = T->ncells0; k < L->nce; k++) MAP_RANGE(L->ce[k].start, L->ce[k].end);
+#undef MAP_RANGE
+    for (d = 0; d < r->depth; d++) {
+        Elem *e = &r->st[d];
+        if (e->start != NOSTART) e->start = map_start(e->start, a, b, c);
+        if (e->kind && e->rstart != NOSTART) e->rstart = map_start(e->rstart, a, b, c);
+    }
+    r->floor = map_end(r->floor, a, b, c);
+}
+
+/* Text written inside the table but outside any cell since its last cell:
+ * browsers put it before the table ("foster parenting"). */
+static void lay_flush_stray(R *r, TCtx *T) {
+    if (r->o.j <= T->te) return;
+    if (r->o.buf[r->o.j - 1] != '\n') put_raw(&r->o, '\n');
+    if (!T->dead && T->idx >= 0 && T->te > T->ts) {
+        if (++T->rotations > MAX_ROT) T->dead = 1;
+        else lay_rotate(r, T, T->ts, T->te, r->o.j);
+    }
+    if (!T->dead) T->ts += r->o.j - T->te;
+    T->te = r->o.j;
+}
+
+static void lay_recount_nl(Out *o) {
+    size_t k = o->j;
+    o->nl = 0;
+    while (k > 0 && o->buf[k - 1] == '\n' && o->nl < 3) { o->nl++; k--; }
+}
+
+/* The open cell of the innermost table ends: its text becomes whole
+ * paragraphs ending in exactly one '\n' (an empty cell is "\n"). */
+static void lay_cell_close(R *r) {
+    TCtx *T = &r->t[r->nt - 1];
+    size_t lo = T->cs > r->floor ? T->cs : r->floor, p = r->o.j;
+    while (p > lo && r->o.buf[p - 1] == '\n') p--;
+    r->o.j = p;
+    if (p == T->cs || r->o.buf[p - 1] != '\n') put_raw(&r->o, '\n');
+    lay_recount_nl(&r->o);
+    if (T->cur_cell >= 0 && !r->lay->failed) r->lay->ce[T->cur_cell].end = r->o.j;
+    T->te = r->o.j;
+    T->cell_open = 0;
+    T->cur_cell = -1;
+    T->cell_elem = -1;
+    r->pending_space = 0;
+}
+
+/* End of a row group: rowspans do not reach past it (rowspan=0 and
+ * too-large rowspans stop at its last row). */
+static void lay_group_end(R *r, TCtx *T) {
+    Lay *L = r->lay;
+    size_t k;
+    int c;
+    if (T->idx >= 0 && !L->failed)
+        for (k = T->grp_first_cell; k < L->nce; k++) {
+            PfCell *ce = &L->ce[k];
+            if (ce->table == T->idx && ce->row + ce->rowspan > T->y) ce->rowspan = T->y - ce->row;
+        }
+    for (c = 0; c < T->nbusy; c++) T->busy[c] = 0;
+    T->grp_first_cell = L->nce;
+}
+
+/* Close the innermost tracked table (its cells, rows and groups are closed). */
+static void lay_table_close(R *r) {
+    TCtx *T = &r->t[r->nt - 1];
+    Lay *L = r->lay;
+    int d;
+    T->row_open = 0;
+    lay_group_end(r, T);
+    lay_flush_stray(r, T);
+    if (T->idx >= 0 && !L->failed) {
+        PfTable *tb = &L->tb[T->idx];
+        tb->nrows = T->y;
+        tb->ncols = T->maxcol;
+        if (T->dead || T->ncells_rec == 0) L->tdead[T->idx] = 1;
+    }
+    free(T->busy);
+    T->busy = NULL;
+    r->floor = r->o.j;
+    /* aligned blocks and fonts around the table go on after it */
+    for (d = 0; d < T->elem; d++) {
+        Elem *e = &r->st[d];
+        if (e->kind && e->susp > 0 && --e->susp == 0) e->rstart = r->o.j;
+    }
+    r->nt--;
+    r->pending_space = 0;
+}
+
+static void lay_row_start(TCtx *T, const char *a, const char *ae) {
+    T->row_open = 1;
+    T->cur_row = T->y++;
+    T->col = 0;
+    T->row_align = a ? attr_align(a, ae, -1) : -1;
+    T->row_valign = a ? attr_valign(a, ae, -1) : -1;
+    T->row_bg = a ? attr_color(a, ae, "bgcolor") : PF_NO_COLOR;
+}
+
+/* The alignment a new table inherits: the innermost aligned block, or the
+ * align of the cell it is in. */
+static int lay_inherited_align(const R *r) {
+    int d, k;
+    for (d = r->depth - 1; d >= 0; d--) {
+        const Elem *e = &r->st[d];
+        if (e->kind == RK_ALIGN) return e->alg;
+        if (e->f & E_CELL)
+            for (k = 0; k < r->nt; k++) if (r->t[k].cell_elem == d) return r->t[k].cur_align;
+    }
+    return PF_ALIGN_LEFT;
+}
+
+/* Record a cell at the grid position the HTML table algorithm gives it. */
+static void lay_add_cell(R *r, TCtx *T, int header, const char *a, const char *ae) {
+    Lay *L = r->lay;
+    PfCell *nv, *ce;
+    char v[32];
+    long cs = 1, rs = 1;
+    int col, k, need;
+    if (L->nce >= PF_MAX_CELLS) { T->dead = 1; return; }
+    if (get_attr(a, ae, "colspan", v, sizeof(v))) {
+        cs = strtol(v, NULL, 10);
+        if (cs < 1) cs = 1;
+        if (cs > 1000) cs = 1000;
+    }
+    if (get_attr(a, ae, "rowspan", v, sizeof(v))) {
+        rs = strtol(v, NULL, 10);
+        if (rs < 0) rs = 1;
+        if (rs == 0 || rs > 65534) rs = 65534;   /* clamped at the row group's end */
+    }
+    col = T->col;
+    while (col < T->nbusy && T->busy[col] > T->cur_row) col++;
+    /* a colspan never covers a column still taken by a rowspan above */
+    for (k = 1; k < cs; k++) if (col + k < T->nbusy && T->busy[col + k] > T->cur_row) break;
+    if (k < cs) cs = k;
+    need = col + (int)cs;
+    if (need > MAX_COLS) { T->dead = 1; return; }
+    if (need > T->nbusy) {
+        int *nb = (int *)realloc(T->busy, (size_t)need * sizeof(int));
+        if (!nb) { L->failed = 1; return; }
+        for (k = T->nbusy; k < need; k++) nb[k] = 0;
+        T->busy = nb;
+        T->nbusy = need;
+    }
+    for (k = col; k < need; k++) T->busy[k] = T->cur_row + (int)rs;
+    T->col = need;
+    if (need > T->maxcol) T->maxcol = need;
+    nv = (PfCell *)grow_arr(L->ce, &L->cce, L->nce, sizeof(PfCell));
+    if (!nv) { L->failed = 1; return; }
+    L->ce = nv;
+    ce = &nv[L->nce];
+    memset(ce, 0, sizeof(*ce));
+    ce->table = T->idx;
+    ce->row = T->cur_row;
+    ce->col = col;
+    ce->rowspan = (int)rs;
+    ce->colspan = (int)cs;
+    ce->header = header;
+    ce->align = attr_align(a, ae, T->row_align >= 0 ? T->row_align :
+                                  header ? PF_ALIGN_CENTER : PF_ALIGN_LEFT);
+    ce->valign = attr_valign(a, ae, T->row_valign >= 0 ? T->row_valign : PF_VALIGN_MIDDLE);
+    attr_len(a, ae, "width", &ce->width, &ce->width_pct);
+    ce->bgcolor = attr_color(a, ae, "bgcolor");
+    if (ce->bgcolor == PF_NO_COLOR) ce->bgcolor = T->row_bg;
+    ce->start = ce->end = r->o.j;
+    T->cur_cell = (int)L->nce++;
+    T->cur_align = ce->align;
+    T->ncells_rec++;
+}
+
+/* Layout mode, before a table/thead/tbody/tfoot/tr/td/th element is pushed:
+ * the table structure. Returns 1 table, 2 row group, 3 row, 4 cell if the
+ * element is part of a tracked table (lay_post must follow the push), 0 if
+ * it is plain flow (a table nested too deep, invisible, or a stray cell). */
+static int lay_pre(R *r, const char *name, const char *a, const char *ae) {
+    Lay *L = r->lay;
+    TCtx *T;
+    int d, kind;
+    if (!strcmp(name, "table")) kind = 1;
+    else if (!strcmp(name, "tbody") || !strcmp(name, "thead") || !strcmp(name, "tfoot")) kind = 2;
+    else if (!strcmp(name, "tr")) kind = 3;
+    else if (!strcmp(name, "td") || !strcmp(name, "th")) kind = 4;
+    else return 0;
+
+    if (kind == 1) {
+        int k;
+        if (!visible(r) || attr_hidden(a, ae) || r->nt >= TMAX || r->depth >= MAX_DEPTH) return 0;
+        if (r->o.j > 0 && !last_is_nl(&r->o)) put(&r->o, '\n');
+        r->pending_space = r->cell_gap = 0;
+        /* aligned blocks and fonts stop at the table (see PfAlign, PfFont) */
+        for (d = 0; d < r->depth; d++) {
+            Elem *e = &r->st[d];
+            if (!e->kind) continue;
+            if (e->susp++ == 0)
+                lay_range_end(r, e, d, e->kind == RK_FONT ? text_end(r, e->rstart) : r->o.j);
+        }
+        T = &r->t[r->nt];
+        memset(T, 0, sizeof(*T));
+        T->idx = -1;
+        T->elem = T->grp_elem = T->row_elem = T->cell_elem = -1;
+        T->cur_cell = -1;
+        T->ts = T->te = T->cs = r->o.j;
+        T->grp_first_cell = T->ncells0 = L->nce;
+        T->nlinks0 = r->links ? r->links->n : 0;
+        T->nspans0 = r->spans ? r->spans->n : 0;
+        T->nimg0 = L->nimg;
+        T->nal0 = L->nal;
+        T->nfo0 = L->nfo;
+        if (L->ntb < PF_MAX_TABLES && !L->failed) {
+            PfTable *nv = (PfTable *)grow_arr(L->tb, &L->ctb, L->ntb, sizeof(PfTable));
+            unsigned char *nd;
+            size_t dcap = L->ctb;
+            if (!nv) { L->failed = 1; return 0; }
+            L->tb = nv;
+            nd = (unsigned char *)realloc(L->tdead, dcap);
+            if (!nd) { L->failed = 1; return 0; }
+            L->tdead = nd;
+            L->tdead[L->ntb] = 0;
+            T->idx = (int)L->ntb++;
+            nv = &L->tb[T->idx];
+            memset(nv, 0, sizeof(*nv));
+            nv->parent_cell = -1;
+            for (k = r->nt - 1; k >= 0; k--)        /* the innermost open recorded cell */
+                if (r->t[k].cell_open && r->t[k].cur_cell >= 0) { nv->parent_cell = r->t[k].cur_cell; break; }
+            attr_len(a, ae, "width", &nv->width, &nv->width_pct);
+            nv->border = attr_int(a, ae, "border", 1);
+            nv->cellpadding = attr_int(a, ae, "cellpadding", -1);
+            nv->cellspacing = attr_int(a, ae, "cellspacing", -1);
+            nv->bgcolor = attr_color(a, ae, "bgcolor");
+            nv->align = attr_align(a, ae, lay_inherited_align(r));
+        }
+        r->nt++;
+        return 1;
+    }
+
+    /* a part of a table: does it belong to a tracked one? */
+    d = find_open(r, "table");
+    if (d < 0 || !(r->st[d].f & E_TBL) || r->nt == 0 || r->t[r->nt - 1].elem != d) {
+        if (kind == 4 && visible(r)) r->pending_space = 1;   /* flow: cells side by side */
+        return 0;
+    }
+    T = &r->t[r->nt - 1];
+    if (T->cell_open) pop_to(r, T->cell_elem);
+    if (kind == 2) {
+        pop_to(r, T->elem + 1);
+        T->row_open = 0;
+        lay_group_end(r, T);
+        return 2;
+    }
+    if (kind == 3) {
+        pop_to(r, (T->grp_elem >= 0 ? T->grp_elem : T->elem) + 1);
+        lay_row_start(T, a, ae);
+        return 3;
+    }
+    /* a cell */
+    if (!T->row_open) lay_row_start(T, NULL, NULL);
+    pop_to(r, (T->row_elem >= 0 ? T->row_elem : T->grp_elem >= 0 ? T->grp_elem : T->elem) + 1);
+    lay_flush_stray(r, T);
+    if (r->depth >= MAX_DEPTH) { T->dead = 1; r->pending_space = 1; return 0; }
+    r->pending_space = r->cell_gap = 0;
+    T->cs = r->o.j;
+    T->cell_open = 1;
+    T->cur_cell = -1;
+    T->cur_align = attr_align(a, ae, name[1] == 'h' ? PF_ALIGN_CENTER : PF_ALIGN_LEFT);
+    if (T->idx >= 0 && !T->dead && !L->failed) lay_add_cell(r, T, name[1] == 'h', a, ae);
+    return 4;
+}
+
+/* After the element of lay_pre's kind was pushed at depth d. */
+static void lay_post(R *r, int kind, int d) {
+    TCtx *T = &r->t[r->nt - 1];
+    switch (kind) {
+    case 1: T->elem = d;      r->st[d].f |= E_TBL;  break;
+    case 2: T->grp_elem = d;  r->st[d].f |= E_TGRP; break;
+    case 3: T->row_elem = d;  r->st[d].f |= E_TROW; break;
+    case 4: T->cell_elem = d; r->st[d].f |= E_CELL; break;
+    }
+}
+
+/* <img> in layout mode: a U+FFFC placeholder and a PfImage. Returns 0 if
+ * the image is left out (no src, hidden, tracking pixel, cap). */
+static int lay_image(R *r, const char *a, const char *ae) {
+    Lay *L = r->lay;
+    char *src = NULL, *alt = NULL, *s, *e;
+    int w, wp, h, hp, hasw, hash_;
+    PfImage *nv, *im;
+    if (!visible(r) || attr_hidden(a, ae) || L->nimg >= PF_MAX_IMAGES || L->failed) return 0;
+    hasw = attr_len(a, ae, "width", &w, &wp);
+    hash_ = attr_len(a, ae, "height", &h, &hp);
+    if (hasw && hash_ && !wp && !hp && w <= 1 && h <= 1) return 0;     /* tracking pixel */
+    if (attr_dup(a, ae, "src", &src) < 0) { L->failed = 1; return 0; }
+    if (src) {   /* trim */
+        for (s = src; is_ws(*s); s++) {}
+        e = s + strlen(s);
+        while (e > s && is_ws(e[-1])) e--;
+        memmove(src, s, (size_t)(e - s));
+        src[e - s] = '\0';
+    }
+    if (!src || !src[0] || !strncasecmp(src, "data:", 5)) {   /* lazy loading: the real URL */
+        char v[2048];
+        if ((get_attr(a, ae, "data-src", v, sizeof(v)) && v[0]) ||
+            (get_attr(a, ae, "data-lazy-src", v, sizeof(v)) && v[0])) {
+            free(src);
+            src = dupstr(v);
+            if (!src) { L->failed = 1; return 0; }
+        }
+    }
+    if (!src || !src[0]) { free(src); return 0; }
+    if (attr_dup(a, ae, "alt", &alt) < 0) { free(src); L->failed = 1; return 0; }
+    if (!alt && !(alt = dupstr(""))) { free(src); L->failed = 1; return 0; }
+    nv = (PfImage *)grow_arr(L->img, &L->cimg, L->nimg, sizeof(PfImage));
+    if (!nv) { free(src); free(alt); L->failed = 1; return 0; }
+    L->img = nv;
+    before_text(r);
+    im = &nv[L->nimg++];
+    im->pos = r->o.j;
+    im->src = src;
+    im->alt = alt;
+    im->width = w;
+    im->height = h;
+    im->border = attr_int(a, ae, "border", 0);
+    {
+        char v[32];
+        im->align = (get_attr(a, ae, "align", v, sizeof(v)) && !strcasecmp(v, "right"))
+                    ? PF_ALIGN_RIGHT : PF_ALIGN_LEFT;
+    }
+    put_raw(&r->o, 0xEF);
+    put_raw(&r->o, 0xBF);
+    put_raw(&r->o, 0xBC);
+    return 1;
+}
+
+/* <body> attributes: the first value of each wins. */
+static void lay_body(R *r, const char *a, const char *ae) {
+    PfBody *b = &r->lay->body;
+    if (b->bgcolor == PF_NO_COLOR) b->bgcolor = attr_color(a, ae, "bgcolor");
+    if (b->text == PF_NO_COLOR) b->text = attr_color(a, ae, "text");
+    if (b->link == PF_NO_COLOR) b->link = attr_color(a, ae, "link");
+    if (b->vlink == PF_NO_COLOR) b->vlink = attr_color(a, ae, "vlink");
+    if (!b->background) {
+        char *bg;
+        if (attr_dup(a, ae, "background", &bg) < 0) { r->lay->failed = 1; return; }
+        if (bg && !bg[0]) { free(bg); bg = NULL; }
+        b->background = bg;
+    }
+}
+
+/* The font size in effect (for <big>/<small>): the innermost sized font,
+ * not looking past a table (fonts do not carry into tables). */
+static int lay_font_size(const R *r) {
+    int d;
+    for (d = r->depth - 1; d >= 0; d--) {
+        if (r->st[d].kind == RK_FONT && r->st[d].fsize > 0) return r->st[d].fsize;
+        if (r->st[d].f & E_TBL) break;
+    }
+    return 3;
+}
+
+/* Which align/font range an element starts, if any (into *e). */
+static void lay_elem_range(R *r, Elem *e, const char *name, const char *a, const char *ae) {
+    char v[64];
+    e->kind = 0;
+    e->susp = 0;
+    e->rstart = r->o.j;
+    if (!strcmp(name, "center")) {
+        e->kind = RK_ALIGN;
+        e->alg = PF_ALIGN_CENTER;
+    } else if ((!strcmp(name, "p") || !strcmp(name, "div") ||
+                (name[0] == 'h' && name[1] >= '1' && name[1] <= '6' && !name[2])) &&
+               get_attr(a, ae, "align", v, sizeof(v))) {
+        int al = parse_align(v, -1);
+        if (al >= 0) { e->kind = RK_ALIGN; e->alg = al; }
+    } else if (!strcmp(name, "font")) {
+        long c = attr_color(a, ae, "color");
+        int sz = 0;
+        if (get_attr(a, ae, "size", v, sizeof(v)) && v[0]) {
+            long n = strtol(v, NULL, 10);
+            if (v[0] == '+' || v[0] == '-') n += 3;
+            if (n >= 1 || v[0] == '+' || v[0] == '-') sz = n < 1 ? 1 : n > 7 ? 7 : (int)n;
+        }
+        if (c != PF_NO_COLOR || sz) { e->kind = RK_FONT; e->fcolor = c; e->fsize = sz; }
+    } else if (!strcmp(name, "big") || !strcmp(name, "small")) {
+        int sz = lay_font_size(r) + (name[0] == 'b' ? 1 : -1);
+        e->kind = RK_FONT;
+        e->fcolor = PF_NO_COLOR;
+        e->fsize = sz < 1 ? 1 : sz > 7 ? 7 : sz;
+    }
+}
+
 static void open_tag(R *r, const char *name, const char *a, const char *ae, int selfclose) {
     Elem *e;
     unsigned f = 0, style = 0;
     char v[2048];
+    int tk = 0;     /* layout: lay_pre's table role */
 
     if (strcmp(name, "br") == 0) {
-        if (visible(r)) { r->pending_space = r->cell_gap = 0; put(&r->o, '\n'); }
+        if (visible(r)) {
+            r->pending_space = r->cell_gap = 0;
+            if (r->layout) put_raw(&r->o, '\n');    /* runs of <br> are kept */
+            else put(&r->o, '\n');
+        }
         return;
     }
     if (strcmp(name, "img") == 0) {
+        /* Layout mode: a placeholder the link (if any) covers. */
+        if (r->layout && lay_image(r, a, ae)) return;
         /* Images are not loaded. An image's alt text can name a link that
          * has no text of its own; that is decided when the link closes. */
         if (r->link_open) {
@@ -1427,7 +2142,7 @@ static void open_tag(R *r, const char *name, const char *a, const char *ae, int 
                     if (l->label) strcpy(l->label, v);
                 }
             }
-        } else if (r->links && visible(r) && !attr_hidden(a, ae)) {
+        } else if (!r->layout && r->links && visible(r) && !attr_hidden(a, ae)) {
             char url[2048], href[2100], label[96];
             long w = get_attr(a, ae, "width", v, sizeof(v)) ? strtol(v, NULL, 10) : 0;
             long h = get_attr(a, ae, "height", v, sizeof(v)) ? strtol(v, NULL, 10) : 0;
@@ -1465,29 +2180,51 @@ static void open_tag(R *r, const char *name, const char *a, const char *ae, int 
     if (!strcmp(name, "input") || !strcmp(name, "select") || !strcmp(name, "button"))
         form_control(r, name, a, ae);
     if (strcmp(name, "body") == 0) {   /* body content ends an unclosed <head> */
-        int d = find_open(r, "head");
+        int d = find_scoped(r, "head");
         if (d >= 0) pop_to(r, d);
+        if (r->layout && r->skip == 0) lay_body(r, a, ae);
     }
     if (strcmp(name, "a") == 0 && r->link_open) {   /* <a> closes an open <a> */
-        int d = find_open(r, "a");
+        int d = find_scoped(r, "a");
         if (d >= 0) pop_to(r, d);
+        else if (r->layout && (d = find_open(r, "a")) >= 0 && (r->st[d].f & E_LINK)) {
+            /* an <a> in a table cell inside a link: the outer link ends
+             * here (links never nest or overlap) */
+            Elem *l = &r->st[d];
+            int k;
+            if (l->start != NOSTART && r->links) {
+                /* only up to the table it wraps: text moved before that
+                 * table later must not land inside this link */
+                size_t end = text_end(r, l->start);
+                for (k = 0; k < r->nt; k++)
+                    if (r->t[k].elem > d) { if (r->t[k].ts < end) end = r->t[k].ts; break; }
+                if (end > l->start) links_add(r->links, l->start, text_end(r, l->start) < end ? text_end(r, l->start) : end, l->href);
+            }
+            l->f &= ~E_LINK;
+            free(l->href); free(l->label); free(l->img);
+            l->href = l->label = l->img = NULL;
+            r->link_open = 0;
+        }
     }
     if (strcmp(name, "li") == 0 || strcmp(name, "dt") == 0 || strcmp(name, "dd") == 0) {
         /* an unclosed <li> ends at the next <li> of the same list */
-        int d = find_open(r, name);
+        int d = find_scoped(r, name);
         int l = r->depth - 1;
         while (l >= 0 && !(r->st[l].f & E_LIST)) l--;
         if (d >= 0 && d > l) pop_to(r, d);
     }
     if (strcmp(name, "p") == 0) {
-        int d = find_open(r, "p");
+        int d = find_scoped(r, "p");
         if (d >= 0 && d == r->depth - 1) pop_to(r, d);
     }
 
-    if (in_list(name, BLOCK_EL)) block(r, in_list(name, PARA_EL) ||
-                                   ((!strcmp(name, "ul") || !strcmp(name, "ol")) && r->lists == 0));
+    if (r->layout) tk = lay_pre(r, name, a, ae);
+    if (tk == 0 && in_list(name, BLOCK_EL))
+        block(r, in_list(name, PARA_EL) ||
+                 ((!strcmp(name, "ul") || !strcmp(name, "ol")) && r->lists == 0));
 
-    if (strcmp(name, "hr") == 0 || in_list(name, VOID_EL) || selfclose) return;
+    /* a self-closing <td/> is still a cell, as in HTML parsing */
+    if (strcmp(name, "hr") == 0 || in_list(name, VOID_EL) || (selfclose && tk == 0)) return;
 
     if (in_list(name, SKIP_EL) || (r->reader && in_list(name, READER_SKIP_EL)) ||
         attr_hidden(a, ae))
@@ -1521,13 +2258,15 @@ static void open_tag(R *r, const char *name, const char *a, const char *ae, int 
         r->pending_space = 0;
     }
     if (!strcmp(name, "dd") && visible(r)) { puts_(&r->o, "    "); r->pending_space = 0; }
-    if (!strcmp(name, "tr")) { block(r, 0); r->cells = 0; }
-    if ((!strcmp(name, "td") || !strcmp(name, "th")) && visible(r)) {
-        if (r->cells++ > 0) r->cell_gap = 1;
-    }
-    if (!strcmp(name, "td") || !strcmp(name, "th")) {
-        if (r->depth < MAX_DEPTH) r->cells_open++;
-        r->cell_start = r->o.j;
+    if (!r->layout) {
+        if (!strcmp(name, "tr")) { block(r, 0); r->cells = 0; }
+        if ((!strcmp(name, "td") || !strcmp(name, "th")) && visible(r)) {
+            if (r->cells++ > 0) r->cell_gap = 1;
+        }
+        if (!strcmp(name, "td") || !strcmp(name, "th")) {
+            if (r->depth < MAX_DEPTH) r->cells_open++;
+            r->cell_start = r->o.j;
+        }
     }
 
     if (r->depth >= MAX_DEPTH) return;    /* absurd nesting: stop tracking */
@@ -1542,6 +2281,10 @@ static void open_tag(R *r, const char *name, const char *a, const char *ae, int 
     e->had_img = 0;
     e->img = NULL;
     e->counter = 0;
+    e->kind = 0;
+    e->susp = 0;
+    if (tk > 0) lay_post(r, tk, r->depth - 1);
+    if (r->layout) lay_elem_range(r, e, name, a, ae);
     if (!strcmp(name, "a") && get_attr(a, ae, "href", v, sizeof(v)) && v[0]) {
         e->href = (char *)malloc(strlen(v) + 1);
         if (e->href) { strcpy(e->href, v); e->f |= E_LINK; r->link_open = 1; }
@@ -1576,7 +2319,7 @@ static int has_reader_root(const char *html, size_t len) {
 /* links == NULL: plain-text mode, links shown inline as "text <URL>".
  * links != NULL: page mode, link spans recorded, no inline URLs. */
 static char *render(const char *html, size_t html_len, Links *links, Spans *spans,
-                    Forms *forms, unsigned opts, int *reader_used, size_t *out_len) {
+                    Forms *forms, Lay *lay, unsigned opts, int *reader_used, size_t *out_len) {
     R *r;
     size_t i;
     char *text;
@@ -1596,6 +2339,9 @@ static char *render(const char *html, size_t html_len, Links *links, Spans *span
     r->spans = spans;
     r->reader = (opts & PF_OPT_READER) && has_reader_root(html, html_len);
     if (reader_used) *reader_used = r->reader;
+    r->layout = lay != NULL;
+    r->lay = lay;
+    r->o.grow = r->layout;
 
     for (i = 0; i < html_len; i++) {
         char c = html[i];
@@ -1626,7 +2372,7 @@ static char *render(const char *html, size_t html_len, Links *links, Spans *span
             }
             e = tag_end(html, i, html_len);
             if (closing) {
-                int d = find_open(r, name);
+                int d = find_scoped(r, name);
                 if (d >= 0) { r->after = e + 1; pop_to(r, d); r->after = 0; }
                 else if (!strcmp(name, "p") || !strcmp(name, "br")) block(r, 0);
             } else if (in_list(name, RAW_EL)) {
@@ -1658,10 +2404,11 @@ static char *render(const char *html, size_t html_len, Links *links, Spans *span
     }
     pop_to(r, 0);
 
-    /* no trailing blank lines */
+    /* no trailing blank lines (and never into a table's last cell) */
     while (r->o.j > 0 && r->o.buf[r->o.j - 1] == '\n' && r->o.j > 1 &&
-           r->o.buf[r->o.j - 2] == '\n')
+           r->o.buf[r->o.j - 2] == '\n' && !(r->layout && r->o.j <= r->floor))
         r->o.j--;
+    if (r->o.failed) { free(r->o.buf); free(r); return NULL; }
     r->o.buf[r->o.j] = '\0';
     if (out_len) *out_len = r->o.j;
     text = r->o.buf;
@@ -1669,23 +2416,293 @@ static char *render(const char *html, size_t html_len, Links *links, Spans *span
     return text;
 }
 
+/* ---- layout mode: input encoding, output check, assembling the page ------ */
+
+/* Strict UTF-8 (no overlongs, surrogates or code points past U+10FFFF)?
+ * Returns the length of the valid sequence at s[0..n), 0 if invalid. */
+static size_t utf8_seq(const unsigned char *s, size_t n) {
+    unsigned char c = s[0];
+    if (c < 0x80) return 1;
+    if (c >= 0xC2 && c <= 0xDF) return n >= 2 && (s[1] & 0xC0) == 0x80 ? 2 : 0;
+    if (c >= 0xE0 && c <= 0xEF) {
+        if (n < 3 || (s[1] & 0xC0) != 0x80 || (s[2] & 0xC0) != 0x80) return 0;
+        if (c == 0xE0 && s[1] < 0xA0) return 0;          /* overlong */
+        if (c == 0xED && s[1] >= 0xA0) return 0;         /* surrogate */
+        return 3;
+    }
+    if (c >= 0xF0 && c <= 0xF4) {
+        if (n < 4 || (s[1] & 0xC0) != 0x80 || (s[2] & 0xC0) != 0x80 || (s[3] & 0xC0) != 0x80) return 0;
+        if (c == 0xF0 && s[1] < 0x90) return 0;
+        if (c == 0xF4 && s[1] >= 0x90) return 0;
+        return 4;
+    }
+    return 0;
+}
+
+static int utf8_valid(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        size_t l = utf8_seq((const unsigned char *)s + i, n - i);
+        if (!l) return 0;
+        i += l;
+    }
+    return 1;
+}
+
+/* Windows-1252 0x80..0x9F (0 = undefined -> U+FFFD); 0xA0..0xFF are Latin-1. */
+static const unsigned short CP1252[32] = {
+    0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0,
+    0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178 };
+
+/* The whole input as Windows-1252 -> UTF-8 (malloc'd), *out_len set. */
+static char *cp1252_to_utf8(const char *in, size_t n, size_t *out_len) {
+    char *d = (char *)malloc(n * 3 + 1);
+    size_t i, j = 0;
+    if (!d) return NULL;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)in[i];
+        unsigned long cp = c;
+        if (c < 0x80) { d[j++] = (char)c; continue; }
+        if (c < 0xA0) cp = CP1252[c - 0x80] ? CP1252[c - 0x80] : 0xFFFD;
+        if (cp < 0x800) {
+            d[j++] = (char)(0xC0 | (cp >> 6));
+            d[j++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            d[j++] = (char)(0xE0 | (cp >> 12));
+            d[j++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            d[j++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    d[j] = '\0';
+    *out_len = j;
+    return d;
+}
+
+/* Make the rendered text valid UTF-8 without moving any byte: a surrogate
+ * from a numeric entity (3 bytes) becomes U+FFFD (3 bytes), any other bad
+ * byte '?'. */
+static void utf8_sanitize(char *s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        unsigned char *u = (unsigned char *)s + i;
+        size_t l = utf8_seq(u, n - i);
+        if (l) { i += l; continue; }
+        if (u[0] == 0xED && n - i >= 3 && (u[1] & 0xC0) == 0x80 && (u[2] & 0xC0) == 0x80) {
+            u[0] = 0xEF; u[1] = 0xBF; u[2] = 0xBD;
+            i += 3;
+        } else {
+            u[0] = '?';
+            i++;
+        }
+    }
+}
+
+typedef struct { size_t k[4]; size_t idx; } SortKey;
+
+static int cmp_key(const void *a, const void *b) {
+    const SortKey *x = (const SortKey *)a, *y = (const SortKey *)b;
+    int i;
+    for (i = 0; i < 4; i++) if (x->k[i] != y->k[i]) return x->k[i] < y->k[i] ? -1 : 1;
+    return x->idx < y->idx ? -1 : x->idx > y->idx;
+}
+
+/* Sort n elements of size sz by keys (filled in by the caller, idx = i);
+ * returns -1 on allocation failure. perm_out (optional) gets new index of
+ * each old index. */
+static int sort_by_keys(void *v, size_t n, size_t sz, SortKey *keys, size_t *perm_out) {
+    char *tmp;
+    size_t i;
+    if (n < 2) { if (perm_out && n) perm_out[0] = 0; return 0; }
+    qsort(keys, n, sizeof(SortKey), cmp_key);
+    tmp = (char *)malloc(n * sz);
+    if (!tmp) return -1;
+    for (i = 0; i < n; i++) {
+        memcpy(tmp + i * sz, (char *)v + keys[i].idx * sz, sz);
+        if (perm_out) perm_out[keys[i].idx] = i;
+    }
+    memcpy(v, tmp, n * sz);
+    free(tmp);
+    return 0;
+}
+
+static void lay_free(Lay *L) {
+    size_t k;
+    for (k = 0; k < L->nimg; k++) { free(L->img[k].src); free(L->img[k].alt); }
+    free(L->img);
+    free(L->al);
+    free(L->fo);
+    free(L->tb);
+    free(L->tdead);
+    free(L->ce);
+    free(L->body.background);
+}
+
+/* Move the layout results into the page: sorted, clamped, tables that fell
+ * back to flow text removed. Returns -1 on allocation failure. */
+static int lay_finish(Lay *L, PfPage *pg) {
+    size_t n = pg->text_len, k, m, cnt;
+    SortKey *keys;
+    size_t maxn = pg->nlinks;
+    if (L->nimg > maxn) maxn = L->nimg;
+    if (L->nal > maxn) maxn = L->nal;
+    if (L->nfo > maxn) maxn = L->nfo;
+    if (L->nce > maxn) maxn = L->nce;
+    keys = (SortKey *)malloc((maxn ? maxn : 1) * sizeof(SortKey));
+    if (!keys) return -1;
+
+    /* links: document order (text moved before a table can reorder them) */
+    for (k = m = 0; k < pg->nlinks; k++) {
+        PfLink *l = &pg->links[k];
+        if (l->end > n) l->end = n;
+        if (l->start >= l->end) { free(l->href); continue; }
+        pg->links[m++] = *l;
+    }
+    pg->nlinks = m;
+    for (k = 0; k < m; k++) {
+        keys[k].k[0] = pg->links[k].start; keys[k].k[1] = keys[k].k[2] = keys[k].k[3] = 0;
+        keys[k].idx = k;
+    }
+    if (sort_by_keys(pg->links, m, sizeof(PfLink), keys, NULL)) goto fail;
+    for (k = m = 0; k < pg->nspans; k++) {
+        PfSpan *sp = &pg->spans[k];
+        if (sp->end > n) sp->end = n;
+        if (sp->start < sp->end) pg->spans[m++] = *sp;
+    }
+    pg->nspans = m;
+
+    pg->body = L->body;
+    L->body.background = NULL;
+
+    for (k = 0; k < L->nimg; k++) {
+        keys[k].k[0] = L->img[k].pos; keys[k].k[1] = keys[k].k[2] = keys[k].k[3] = 0;
+        keys[k].idx = k;
+    }
+    if (sort_by_keys(L->img, L->nimg, sizeof(PfImage), keys, NULL)) goto fail;
+    pg->images = L->img; pg->nimages = L->nimg;
+    L->img = NULL; L->nimg = 0;
+
+    /* aligns and fonts: outer before inner (start up, end down, depth up) */
+    for (k = cnt = 0; k < L->nal; k++) {
+        AlRec *a = &L->al[k];
+        if (a->a.end > n) a->a.end = n;
+        if (a->a.start < a->a.end) L->al[cnt++] = *a;
+    }
+    for (k = 0; k < cnt; k++) {
+        keys[k].k[0] = L->al[k].a.start; keys[k].k[1] = (size_t)-1 - L->al[k].a.end;
+        keys[k].k[2] = (size_t)L->al[k].depth; keys[k].k[3] = L->al[k].seq; keys[k].idx = k;
+    }
+    if (sort_by_keys(L->al, cnt, sizeof(AlRec), keys, NULL)) goto fail;
+    if (cnt) {
+        pg->aligns = (PfAlign *)malloc(cnt * sizeof(PfAlign));
+        if (!pg->aligns) goto fail;
+        for (k = 0; k < cnt; k++) pg->aligns[k] = L->al[k].a;
+        pg->naligns = cnt;
+    }
+    for (k = cnt = 0; k < L->nfo; k++) {
+        FoRec *f = &L->fo[k];
+        if (f->f.end > n) f->f.end = n;
+        if (f->f.start < f->f.end) L->fo[cnt++] = *f;
+    }
+    for (k = 0; k < cnt; k++) {
+        keys[k].k[0] = L->fo[k].f.start; keys[k].k[1] = (size_t)-1 - L->fo[k].f.end;
+        keys[k].k[2] = (size_t)L->fo[k].depth; keys[k].k[3] = L->fo[k].seq; keys[k].idx = k;
+    }
+    if (sort_by_keys(L->fo, cnt, sizeof(FoRec), keys, NULL)) goto fail;
+    if (cnt) {
+        pg->fonts = (PfFont *)malloc(cnt * sizeof(PfFont));
+        if (!pg->fonts) goto fail;
+        for (k = 0; k < cnt; k++) pg->fonts[k] = L->fo[k].f;
+        pg->nfonts = cnt;
+    }
+
+    /* tables and cells: drop the ones that fell back to flow text */
+    if (L->ntb) {
+        int *newt = (int *)malloc(L->ntb * sizeof(int));
+        int *newc = (int *)malloc((L->nce ? L->nce : 1) * sizeof(int));
+        size_t *perm = (size_t *)malloc((L->nce ? L->nce : 1) * sizeof(size_t));
+        size_t nt = 0, nc = 0;
+        if (!newt || !newc || !perm) { free(newt); free(newc); free(perm); goto fail; }
+        for (k = 0; k < L->ntb; k++) newt[k] = L->tdead[k] ? -1 : (int)nt++;
+        for (k = 0; k < L->nce; k++) newc[k] = newt[L->ce[k].table] < 0 ? -1 : (int)nc++;
+        if (nt) {
+            pg->tables = (PfTable *)malloc(nt * sizeof(PfTable));
+            if (!pg->tables) { free(newt); free(newc); free(perm); goto fail; }
+            for (k = 0; k < L->ntb; k++) {
+                PfTable t = L->tb[k];
+                int p = t.parent_cell;
+                if (newt[k] < 0) continue;
+                while (p >= 0 && newc[p] < 0) p = L->tb[L->ce[p].table].parent_cell;
+                t.parent_cell = p;      /* old cell index; renumbered below */
+                pg->tables[newt[k]] = t;
+            }
+            pg->ntables = nt;
+        }
+        if (nc) {
+            pg->cells = (PfCell *)malloc(nc * sizeof(PfCell));
+            if (!pg->cells) { free(newt); free(newc); free(perm); goto fail; }
+            for (k = 0; k < L->nce; k++)
+                if (newc[k] >= 0) {
+                    pg->cells[newc[k]] = L->ce[k];
+                    pg->cells[newc[k]].table = newt[L->ce[k].table];
+                }
+            for (k = 0; k < nc; k++) {
+                keys[k].k[0] = pg->cells[k].start; keys[k].k[1] = keys[k].k[2] = keys[k].k[3] = 0;
+                keys[k].idx = k;
+            }
+            if (sort_by_keys(pg->cells, nc, sizeof(PfCell), keys, perm)) {
+                free(newt); free(newc); free(perm); goto fail;
+            }
+            pg->ncells = nc;
+        }
+        for (k = 0; k < pg->ntables; k++) {
+            int p = pg->tables[k].parent_cell;
+            pg->tables[k].parent_cell = p < 0 ? -1 : (int)perm[newc[p]];
+        }
+        free(newt); free(newc); free(perm);
+    }
+    free(keys);
+    return 0;
+fail:
+    free(keys);
+    return -1;
+}
+
 PfPage *pf_render_page_opts(const char *html, size_t html_len, unsigned opts) {
     Links L;
     Spans S;
     Forms F;
+    Lay Y, *lay = NULL;
+    char *conv = NULL;
     PfPage *page = (PfPage *)calloc(1, sizeof(PfPage));
     if (!page) return NULL;
+    page->body.bgcolor = page->body.text = page->body.link = page->body.vlink = PF_NO_COLOR;
     memset(&L, 0, sizeof(L));
     memset(&S, 0, sizeof(S));
     memset(&F, 0, sizeof(F));
-    page->text = render(html, html_len, &L, &S, &F, opts, &page->reader, &page->text_len);
+    memset(&Y, 0, sizeof(Y));
+    if ((opts & PF_OPT_LAYOUT) && !(opts & PF_OPT_READER)) {
+        lay = &Y;
+        Y.body.bgcolor = Y.body.text = Y.body.link = Y.body.vlink = PF_NO_COLOR;
+        /* The text must be UTF-8 (the image placeholders are): a page that
+         * is not valid UTF-8 is read as Windows-1252, whatever it declares. */
+        if (!utf8_valid(html, html_len)) {
+            conv = cp1252_to_utf8(html, html_len, &html_len);
+            if (!conv) { free(page); return NULL; }
+            html = conv;
+        }
+    }
+    page->text = render(html, html_len, &L, &S, &F, lay, opts, &page->reader, &page->text_len);
     page->links = L.v;
     page->nlinks = L.n;
     page->spans = S.v;
     page->nspans = S.n;
     page->forms = F.v;
     page->nforms = F.n;
-    if (!page->text || L.failed || S.failed || F.failed) {
+    if (!page->text || L.failed || S.failed || F.failed || (lay && Y.failed)) {
+        if (lay) lay_free(&Y);
+        free(conv);
         pf_page_free(page);
         return NULL;
     }
@@ -1697,6 +2714,14 @@ PfPage *pf_render_page_opts(const char *html, size_t html_len, unsigned opts) {
         for (k = 0; k < page->nspans; k++)
             if (page->spans[k].end > page->text_len) page->spans[k].end = page->text_len;
     }
+    if (lay) {
+        int rc;
+        utf8_sanitize(page->text, page->text_len);
+        rc = lay_finish(&Y, page);
+        lay_free(&Y);
+        if (rc) { free(conv); pf_page_free(page); return NULL; }
+    }
+    free(conv);
     return page;
 }
 
@@ -1713,6 +2738,13 @@ void pf_page_free(PfPage *page) {
     for (k = 0; k < page->nforms; k++) form_free(&page->forms[k]);
     free(page->forms);
     free(page->text);
+    free(page->body.background);
+    for (k = 0; k < page->nimages; k++) { free(page->images[k].src); free(page->images[k].alt); }
+    free(page->images);
+    free(page->aligns);
+    free(page->fonts);
+    free(page->tables);
+    free(page->cells);
     free(page);
 }
 
@@ -1770,7 +2802,7 @@ void pf_page_utf16_ranges(const PfPage *page, unsigned long *starts, unsigned lo
 }
 
 char *pf_strip_html(const char *html, size_t html_len) {
-    return render(html, html_len, NULL, NULL, NULL, 0, NULL, NULL);
+    return render(html, html_len, NULL, NULL, NULL, NULL, 0, NULL, NULL);
 }
 
 void pf_extract_title(const char *html, size_t len, char *title_buf, size_t bufsz) {

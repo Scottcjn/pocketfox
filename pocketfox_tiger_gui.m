@@ -28,6 +28,8 @@
 #include "pocketfox_history.h"
 #import "pocketfox_skin.h"
 #import "pocketfox_downloads.h"
+#import "pocketfox_layout.h"
+#include "pocketfox_detect.h"
 
 /* Forward declarations from pocketfox_ssl_tiger.c */
 extern int pocketfox_ssl_init(void);
@@ -250,6 +252,10 @@ static NSString *history_file(void) { return support_file(@"history.txt"); }
 static Bookmarks       g_bookmarks;
 static int             g_readerMode = 1;   /* show only <main>/<article> when the page has one */
 static int             g_preferLite = 1;   /* rewrite CNN/NPR to their text editions */
+static int             g_layout = 1;       /* classic layout (tables, images, colors) for pages
+                                              Reader Mode leaves alone */
+/* View > Page Style: 0 Automatic (detect each page), 1 Classic, 2 Modern */
+static int             g_pageStyle = 0;
 static NSMutableArray *g_browsers;         /* every open browser window's controller */
 
 /* One browser window: its page, its Back/Forward list, its loads. */
@@ -280,6 +286,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     NSMutableArray *formControls; /* the open form panel's controls, by field (NSNull if none) */
     char          pageURL[2048];
     int           loadGen;      /* bumped per navigation; stale results are dropped */
+    NSString     *lastStyle;    /* how the shown page was drawn: "Classic layout"... */
 }
 + (PfBrowser *)openWindowWithURL:(NSString *)url;
 + (void)refreshAllBookmarkMenus;
@@ -314,6 +321,9 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
 - (void)loadImage:(NSString *)linkValue;
 - (void)imageThread:(NSValue *)v;
 - (void)imageDone:(NSValue *)v;
+- (void)layoutImagesThread:(NSArray *)jobs;
+- (void)layoutImageDone:(NSValue *)v;
+- (void)loadLayoutImages:(NSArray *)found background:(const char *)bg base:(const char *)base;
 - (void)rebuildBookmarkMenu;
 - (void)updateNavButtons;
 - (void)setStatus:(NSString *)text;
@@ -435,6 +445,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
 }
 
 - (void)dealloc {
+    [lastStyle release];
     [backBtn release];
     [fwdBtn release];
     [urlField release];
@@ -710,6 +721,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
 
 /* The start page (also Home). */
 - (void)showWelcome {
+    [contentView setBackgroundColor:RETRO ? pf_skin_page_color() : [NSColor whiteColor]];
     [contentView setString:
         @"   ____            _        _   _____          \n"
         @"  |  _ \\ ___   ___| | _____| |_|  ___|____  __\n"
@@ -788,6 +800,10 @@ typedef struct {
     int            w, h, srcw, srch;
     size_t         bytes;          /* image file size */
     char           error[256];
+    /* classic layout images */
+    unsigned long  pos;            /* attachment character index */
+    int            dispw, disph;   /* size the page asked for, 0 = the image's own */
+    int            background;     /* <body background>: tile it */
 } PfImageJob;
 
 static double now_s(void) {
@@ -936,9 +952,11 @@ static NSString *kb(size_t n) {
     if (!resp || resp->status_code < 0) {
         BOOL stopped = resp && strcmp(resp->error, "Stopped") == 0;
         /* A stopped load leaves the old page in place. */
-        if (!stopped)
+        if (!stopped) {
+            [contentView setBackgroundColor:RETRO ? pf_skin_page_color() : [NSColor whiteColor]];
             [contentView setString:resp ? [NSString stringWithFormat:@"Error: %s", resp->error]
                                         : @"Error: out of memory"];
+        }
         [self setStatus:stopped ? @"Stopped" : @"Failed"];
         return;
     }
@@ -959,7 +977,9 @@ static NSString *kb(size_t n) {
 
     /* Content */
     if (viewSource) {
-        NSString *displayText = [NSString stringWithUTF8String:resp->body];
+        NSString *displayText;
+        [contentView setBackgroundColor:RETRO ? pf_skin_page_color() : [NSColor whiteColor]];
+        displayText = [NSString stringWithUTF8String:resp->body];
         if (!displayText)
             displayText = [NSString stringWithCString:resp->body
                                              encoding:NSISOLatin1StringEncoding];
@@ -984,6 +1004,7 @@ static NSString *kb(size_t n) {
     if (resp->reused) status = [status stringByAppendingString:@" | same connection"];
     else if (resp->tls_resumed) status = [status stringByAppendingString:@" | TLS resumed"];
     if (nlinks > 0) status = [status stringByAppendingFormat:@" | %d links", nlinks];
+    if (!viewSource && lastStyle) status = [status stringByAppendingFormat:@" | %@", lastStyle];
     if (note) status = [status stringByAppendingFormat:@" | %@", note];
     else status = [status stringByAppendingFormat:@" | %.1f s", secs];
     [self setStatus:status];
@@ -1029,9 +1050,35 @@ static NSFont *font_for_style(unsigned style) {
 /* Render HTML into the content view with clickable links. Returns the number
  * of links made clickable (http/https targets only). */
 - (int)showRenderedHTML:(const char *)body length:(size_t)len baseURL:(const char *)base {
-    PfPage *page = pf_render_page_opts(body, len, g_readerMode ? PF_OPT_READER : 0);
+    PfPage *page;
     NSString *text;
-    BOOL utf8 = YES;
+    BOOL utf8 = YES, layout = NO;
+    NSColor *linkC = nil, *vlinkC = nil;
+    NSArray *layoutImages = nil;
+
+    /* Which era is the page from? Automatic detection, unless the View
+     * menu says otherwise. Reader Mode still takes article pages; a page
+     * it leaves alone is drawn as its era drew it. */
+    PfDetect det;
+    BOOL classic;
+    pf_detect_page(body, len, &det);
+    if (g_pageStyle == 1) det.style = PF_STYLE_CLASSIC;
+    else if (g_pageStyle == 2) det.style = PF_STYLE_MODERN;
+    classic = g_layout && det.style == PF_STYLE_CLASSIC;
+    if (classic && !g_readerMode) {
+        page = pf_render_page_opts(body, len, PF_OPT_LAYOUT);
+        layout = page != NULL;
+    } else {
+        page = pf_render_page_opts(body, len, g_readerMode ? PF_OPT_READER : 0);
+        if (classic && page && !page->reader) {
+            PfPage *lp = pf_render_page_opts(body, len, PF_OPT_LAYOUT);
+            if (lp) { pf_page_free(page); page = lp; layout = YES; }
+        }
+    }
+    [lastStyle release];
+    lastStyle = [(page && page->reader ? @"Reader"
+                  : [NSString stringWithUTF8String:pf_detect_style_name(det.style)]) retain];
+    [contentView setBackgroundColor:RETRO ? pf_skin_page_color() : [NSColor whiteColor]];
     NSMutableAttributedString *as;
     NSDictionary *baseAttrs;
     int linked = 0;
@@ -1099,7 +1146,11 @@ static NSFont *font_for_style(unsigned style) {
             size_t k;
             unsigned long textLen = (unsigned long)[text length];
             NSMutableSet *visited = nil;   /* Classic skin: pages in History show purple */
-            if (RETRO) {
+            if (layout) {
+                linkC = pf_layout_color(page->body.link);
+                vlinkC = pf_layout_color(page->body.vlink);
+            }
+            if (RETRO || vlinkC) {
                 size_t hn = pf_history_count(), hi;
                 visited = [NSMutableSet setWithCapacity:hn];
                 for (hi = 0; hi < hn; hi++) {
@@ -1137,9 +1188,12 @@ static NSFont *font_for_style(unsigned style) {
                 if (!target) continue;
                 [as addAttributes:[NSDictionary dictionaryWithObjectsAndKeys:
                                       target, NSLinkAttributeName,
-                                      !RETRO ? [NSColor blueColor]
-                                      : [visited containsObject:target] ? pf_skin_visited_color()
-                                      : pf_skin_link_color(), NSForegroundColorAttributeName,
+                                      [visited containsObject:target]
+                                          ? (vlinkC ? vlinkC : RETRO ? pf_skin_visited_color()
+                                                                     : [NSColor blueColor])
+                                          : (linkC ? linkC : RETRO ? pf_skin_link_color()
+                                                                   : [NSColor blueColor]),
+                                      NSForegroundColorAttributeName,
                                       [NSNumber numberWithInt:1], NSUnderlineStyleAttributeName,
                                       nil]
                             range:NSMakeRange(st[k], ln[k])];
@@ -1150,8 +1204,31 @@ static NSFont *font_for_style(unsigned style) {
         free(ln);
     }
 
+    if (layout) {
+        NSFont *bf = [baseAttrs objectForKey:NSFontAttributeName];
+        NSColor *bg = pf_layout_color(page->body.bgcolor);
+        layoutImages = pf_layout_apply(as, page, utf8, bf ? [bf pointSize] : 14.0f,
+                                       [[contentView textContainer] containerSize].width);
+        if (bg) [contentView setBackgroundColor:bg];
+    }
+    if (det.style == PF_STYLE_SCRIPT) {
+        /* Built by JavaScript: show what the page offers without it
+         * (<noscript>, if any), then say plainly why it is thin. */
+        NSString *why = [NSString stringWithFormat:
+            @"%@This page is built by JavaScript (%s), which PocketFox does not run. "
+            @"Try the site's mobile, \"lite\" or \"basic HTML\" version.\n",
+            [[as string] length] ? @"\n\n" : @"", det.reason];
+        NSDictionary *wa = [NSDictionary dictionaryWithObjectsAndKeys:
+            [NSFont systemFontOfSize:ZOOM(12)], NSFontAttributeName,
+            [NSColor grayColor], NSForegroundColorAttributeName, nil];
+        NSAttributedString *w = [[NSAttributedString alloc] initWithString:why attributes:wa];
+        [as appendAttributedString:w];
+        [w release];
+    }
     [[contentView textStorage] setAttributedString:as];
     [as release];
+    if (layout && ([layoutImages count] || page->body.background))
+        [self loadLayoutImages:layoutImages background:page->body.background base:base];
 
     /* Keep the page while it has forms: a click on one reads its fields. */
     snprintf(pageURL, sizeof(pageURL), "%s", base);
@@ -1607,9 +1684,9 @@ done:
                            withObject:[NSValue valueWithPointer:job]];
 }
 
-- (void)imageThread:(NSValue *)v {
-    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-    PfImageJob *job = (PfImageJob *)[v pointerValue];
+/* Fetch and decode one image job (background thread). Sets job->rgba,
+ * w, h, or job->error. */
+static void fetch_and_decode(PfImageJob *job) {
     HttpResponse *r = http_fetch_opts(job->url, 5, &job->cancel,
                                       PF_FETCH_NO_COOKIES | PF_FETCH_IMAGE);
     if (!r || r->status_code != 200 || !r->body_len) {
@@ -1639,7 +1716,11 @@ done:
                 if (ph) CFNumberGetValue(ph, kCFNumberIntType, &job->srch);
                 CFRelease(props);
             }
-            img = CGImageSourceCreateThumbnailAtIndex(src, 0, opts);
+            /* never enlarge: small GIFs stay pixel-exact */
+            if (job->srcw > 0 && job->srch > 0 && maxpx >= job->srcw && maxpx >= job->srch)
+                img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+            else
+                img = CGImageSourceCreateThumbnailAtIndex(src, 0, opts);
             CFRelease(opts);
             CFRelease(max);
         }
@@ -1671,8 +1752,113 @@ done:
         if (data) CFRelease(data);
     }
     http_response_free(r);
+}
+
+/* The decoded pixels as an NSImage of w x h points (nil on failure). */
+static NSImage *job_image(PfImageJob *job, float w, float h) {
+    NSBitmapImageRep *rep;
+    NSImage *img = nil;
+    if (!job->rgba) return nil;
+    rep = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL pixelsWide:job->w pixelsHigh:job->h
+                   bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+                  colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:job->w * 4
+                    bitsPerPixel:32];
+    if (rep && [rep bitmapData]) {
+        memcpy([rep bitmapData], job->rgba, (size_t)job->w * job->h * 4);
+        [rep setSize:NSMakeSize(w, h)];
+        img = [[[NSImage alloc] initWithSize:NSMakeSize(w, h)] autorelease];
+        [img addRepresentation:rep];
+    }
+    [rep release];
+    return img;
+}
+
+- (void)imageThread:(NSValue *)v {
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    fetch_and_decode((PfImageJob *)[v pointerValue]);
     [self performSelectorOnMainThread:@selector(imageDone:) withObject:v waitUntilDone:NO];
     [pool release];
+}
+
+/* ---- Classic layout: the page's images, loaded by themselves ---- */
+
+#define LAYOUT_IMAGE_BYTES (8 * 1024 * 1024)   /* per page; the rest keep their blank box */
+
+/* One thread per page, one image after another: they usually come from
+ * the same server, so the kept-alive connection serves them all. */
+- (void)layoutImagesThread:(NSArray *)jobs {
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    unsigned i;
+    size_t total = 0;
+    for (i = 0; i < [jobs count]; i++) {
+        NSValue *v = [jobs objectAtIndex:i];
+        PfImageJob *job = (PfImageJob *)[v pointerValue];
+        if (job->gen != loadGen || total >= LAYOUT_IMAGE_BYTES) {   /* page gone, or enough */
+            job->gen = -1;
+        } else {
+            fetch_and_decode(job);
+            total += job->bytes;
+        }
+        [self performSelectorOnMainThread:@selector(layoutImageDone:) withObject:v
+                            waitUntilDone:NO];
+    }
+    [pool release];
+}
+
+- (void)layoutImageDone:(NSValue *)v {
+    PfImageJob *job = (PfImageJob *)[v pointerValue];
+    if (job->gen == loadGen && job->rgba) {
+        float w = job->dispw > 0 ? job->dispw : job->w;
+        float h = job->disph > 0 ? job->disph : job->h;
+        if (job->dispw > 0 && job->disph <= 0) h = job->h * w / job->w;   /* keep the shape */
+        if (job->disph > 0 && job->dispw <= 0) w = job->w * h / job->h;
+        if (job->background) {
+            NSImage *img = job_image(job, job->w, job->h);
+            if (img) [contentView setBackgroundColor:[NSColor colorWithPatternImage:img]];
+        } else {
+            NSImage *img = job_image(job, w, h);
+            if (img) pf_layout_set_image([contentView textStorage], job->pos, img);
+        }
+    }
+    free(job->rgba);
+    free(job);
+}
+
+/* Queue the images pf_layout_apply() found, plus the body background. */
+- (void)loadLayoutImages:(NSArray *)found background:(const char *)bg base:(const char *)base {
+    NSMutableArray *jobs = [NSMutableArray array];
+    float width = [[contentView textContainer] containerSize].width;
+    unsigned i;
+    for (i = 0; i <= [found count]; i++) {
+        PfImageJob *job;
+        char abs[2048];
+        const char *src;
+        if (i < [found count]) src = [[[found objectAtIndex:i] objectForKey:@"src"] UTF8String];
+        else src = bg;   /* the background goes last: the pictures matter more */
+        if (!src || !src[0] || pf_resolve_url(base, src, abs, sizeof(abs)) != PF_URL_OK) continue;
+        job = (PfImageJob *)calloc(1, sizeof(PfImageJob));
+        if (!job) break;
+        snprintf(job->url, sizeof(job->url), "%s", abs);
+        job->gen = loadGen;
+        if (i < [found count]) {
+            NSDictionary *d = [found objectAtIndex:i];
+            job->pos = [[d objectForKey:@"pos"] unsignedLongValue];
+            job->dispw = [[d objectForKey:@"w"] intValue];
+            job->disph = [[d objectForKey:@"h"] intValue];
+            job->maxpx = job->dispw > job->disph ? job->dispw : job->disph;
+            if (job->maxpx <= 0) job->maxpx = (int)(width - 30);
+            if (job->maxpx > 1024) job->maxpx = 1024;
+            if (job->maxpx < 16) job->maxpx = 16;
+        } else {
+            job->background = 1;
+            job->maxpx = 1024;
+        }
+        [jobs addObject:[NSValue valueWithPointer:job]];
+    }
+    if ([jobs count])
+        [NSThread detachNewThreadSelector:@selector(layoutImagesThread:) toTarget:self
+                               withObject:jobs];
 }
 
 - (void)imageDone:(NSValue *)v {
@@ -1692,18 +1878,10 @@ done:
         }
     }
     if (found.location != NSNotFound && job->rgba) {
-        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
-            initWithBitmapDataPlanes:NULL pixelsWide:job->w pixelsHigh:job->h
-                       bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
-                      colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:job->w * 4
-                        bitsPerPixel:32];
-        if (rep && [rep bitmapData]) {
-            NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(job->w, job->h)];
-            NSTextAttachmentCell *cell;
+        NSImage *img = job_image(job, job->w, job->h);
+        if (img) {
+            NSTextAttachmentCell *cell = [[NSTextAttachmentCell alloc] initImageCell:img];
             NSTextAttachment *att = [[NSTextAttachment alloc] init];
-            memcpy([rep bitmapData], job->rgba, (size_t)job->w * job->h * 4);
-            [img addRepresentation:rep];
-            cell = [[NSTextAttachmentCell alloc] initImageCell:img];
             [att setAttachmentCell:cell];
             [ts replaceCharactersInRange:found
                     withAttributedString:[NSAttributedString attributedStringWithAttachment:att]];
@@ -1711,9 +1889,7 @@ done:
                              job->srcw, job->srch, kb(job->bytes), job->w, job->h]];
             [cell release];
             [att release];
-            [img release];
         }
-        [rep release];
     } else if (job->error[0] && job->gen == loadGen) {
         [self setStatus:[NSString stringWithUTF8String:job->error]];
     }
@@ -1891,6 +2067,8 @@ done:
 @interface PfAppDelegate : NSObject
 - (void)newWindowAction:(id)sender;
 - (void)readerModeAction:(id)sender;
+- (void)layoutAction:(id)sender;
+- (void)pageStyleAction:(id)sender;
 - (void)liteModeAction:(id)sender;
 - (void)zoomAction:(id)sender;
 - (void)clearCookiesAction:(id)sender;
@@ -1919,6 +2097,27 @@ done:
         [sender setState:RETRO ? NSOnState : NSOffState];
     [[NSUserDefaults standardUserDefaults] setInteger:g_skin forKey:@"Skin"];
     [PfBrowser reskinAll];
+}
+
+- (void)layoutAction:(id)sender {
+    g_layout = !g_layout;
+    if ([sender respondsToSelector:@selector(setState:)])
+        [sender setState:g_layout ? NSOnState : NSOffState];
+    [[NSUserDefaults standardUserDefaults] setBool:g_layout forKey:@"ClassicLayout"];
+    [PfBrowser rerenderAll];
+}
+
+/* View > Page Style: Automatic (tag 0), Classic (1), Modern (2). */
+- (void)pageStyleAction:(id)sender {
+    NSMenu *m = [sender menu];
+    int i;
+    g_pageStyle = (int)[sender tag];
+    for (i = 0; i < [m numberOfItems]; i++) {
+        NSMenuItem *it = [m itemAtIndex:i];
+        [it setState:[it tag] == g_pageStyle ? NSOnState : NSOffState];
+    }
+    [[NSUserDefaults standardUserDefaults] setInteger:g_pageStyle forKey:@"PageStyle"];
+    [PfBrowser rerenderAll];
 }
 
 - (void)liteModeAction:(id)sender {
@@ -2036,6 +2235,11 @@ int main(int argc, char *argv[]) {
     {   /* Classic skin unless the user turned it off */
         NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
         if ([d objectForKey:@"Skin"]) g_skin = [d integerForKey:@"Skin"] == 0 ? 0 : 1;
+        if ([d objectForKey:@"ClassicLayout"]) g_layout = [d boolForKey:@"ClassicLayout"] ? 1 : 0;
+        if ([d objectForKey:@"PageStyle"]) {
+            int ps = (int)[d integerForKey:@"PageStyle"];
+            g_pageStyle = ps >= 0 && ps <= 2 ? ps : 0;
+        }
     }
 
     [NSApplication sharedApplication];
@@ -2122,6 +2326,36 @@ int main(int argc, char *argv[]) {
     [readerItem setTarget:app];
     [readerItem setState:NSOnState];
     [viewMenu addItem:readerItem];
+    {
+        NSMenuItem *layoutItem = [[NSMenuItem alloc]
+            initWithTitle:@"Classic Page Layout (tables, pictures, colors)"
+                   action:@selector(layoutAction:) keyEquivalent:@""];
+        [layoutItem setTarget:app];
+        [layoutItem setState:g_layout ? NSOnState : NSOffState];
+        [viewMenu addItem:layoutItem];
+        [layoutItem release];
+    }
+    {
+        NSString *names[3] = { @"Automatic (detect each page)", @"Always Classic", @"Always Modern" };
+        NSMenuItem *styleItem = [[NSMenuItem alloc] initWithTitle:@"Page Style" action:NULL
+                                                    keyEquivalent:@""];
+        NSMenu *styleMenu = [[NSMenu alloc] initWithTitle:@"Page Style"];
+        int i;
+        for (i = 0; i < 3; i++) {
+            NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:names[i]
+                                                        action:@selector(pageStyleAction:)
+                                                 keyEquivalent:@""];
+            [it setTag:i];
+            [it setTarget:app];
+            [it setState:i == g_pageStyle ? NSOnState : NSOffState];
+            [styleMenu addItem:it];
+            [it release];
+        }
+        [styleItem setSubmenu:styleMenu];
+        [viewMenu addItem:styleItem];
+        [styleMenu release];
+        [styleItem release];
+    }
     NSMenuItem *liteItem = [[NSMenuItem alloc]
         initWithTitle:@"Prefer Text-Only News Sites"
                action:@selector(liteModeAction:)

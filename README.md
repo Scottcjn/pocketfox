@@ -27,9 +27,16 @@ switches to the plain Aqua look; the choice is remembered.
 
 ![Classic skin on a Power Mac G5](docs/screens/classic-skin-g5.png)
 
-The 1996 Space Jam website, with its logo tapped in, over TLS 1.3:
+Classic page layout: PocketFox looks at each page and draws 1990s/2000s
+HTML the way Netscape did, with real tables (colspan, rowspan, valign),
+pictures loaded by themselves, `<center>`, `<font>` sizes and colors, and
+the page's own background. The 1996 Space Jam website, over TLS 1.3:
 
 ![Space Jam 1996 on a Power Mac G5](docs/screens/spacejam-1996-g5.png)
+
+Hacker News, a table layout from 2007, drawn the same way:
+
+![Hacker News on a Power Mac G5](docs/screens/hackernews-classic-g5.png)
 
 Downloads (Window > Downloads, Option-Cmd-L): pause, resume, and pick up
 where they stopped after a dropped connection or a Quit:
@@ -100,6 +107,14 @@ Find (Cmd-F) and text size:
   resolution). Scripts and styles are stripped, and named and numeric HTML
   entities are decoded.
 - Reader Mode (Cmd-R) shows only the article.
+- Each page is checked for the era it was written in (View > Page Style;
+  Automatic by default, shown in the status bar):
+  - Classic layout for 1990s/2000s HTML: tables with colspan, rowspan and
+    valign, pictures loaded automatically (300 per page, 8 MB), `<center>`,
+    `<font>` sizes and colors, `<body>` colors and tiled background.
+  - Modern layout for HTML5 pages.
+  - Pages built entirely by JavaScript get their `<noscript>` content and a
+    plain note saying so.
 - Tap-to-load images: pages show "[image]" controls, and an image loads when
   you click it. Images are decoded straight to window size, at most 640 px
   wide. One 500x743, 104 KB photo raised memory by about 1.3 MB.

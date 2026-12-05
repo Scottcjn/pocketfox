@@ -104,6 +104,80 @@ typedef struct {
 #define PF_HREF_FORM   "pocketfox-form:"    /* + decimal index into PfPage.forms */
 #define PF_HREF_IMAGE  "pocketfox-image:"   /* + image URL as written in the page */
 
+/* ---- classic page layout (PF_OPT_LAYOUT only; all empty otherwise) -------
+ * Structure for drawing a 1990s page the way Netscape 3 did: NSTextTable
+ * cells, inline images, colors, alignment. Byte offsets are into PfPage.text. */
+
+#define PF_NO_COLOR (-1L)
+
+/* <body> attributes. The first value of each attribute wins if a page has
+ * several <body> tags. Colors are 0xRRGGBB or PF_NO_COLOR. */
+typedef struct {
+    long  bgcolor, text, link, vlink;
+    char *background;          /* <body background=...> as written (entities decoded), or NULL */
+} PfBody;
+
+#define PF_ALIGN_LEFT    0
+#define PF_ALIGN_CENTER  1
+#define PF_ALIGN_RIGHT   2
+#define PF_VALIGN_MIDDLE 0     /* the HTML default for cells */
+#define PF_VALIGN_TOP    1
+#define PF_VALIGN_BOTTOM 2
+
+/* Inline image: exactly the 3 bytes EF BF BC (U+FFFC) at text[pos]. If the
+ * image is inside <a>, the PfLink of that <a> covers those bytes. Sorted by pos. */
+typedef struct {
+    size_t pos;
+    char  *src;                /* as written, entities decoded (never NULL or "") */
+    char  *alt;                /* or "" */
+    int    width, height;      /* attributes in px, 0 if absent or given as % */
+    int    border;             /* -1 absent */
+    int    align;              /* PF_ALIGN_RIGHT for align=right, else PF_ALIGN_LEFT */
+} PfImage;
+
+/* Paragraph alignment from <center>, <p align>, <div align>, <h1..6 align>:
+ * bytes [start,end) are whole paragraphs. Ranges nest; the array is sorted
+ * so that applying it in order makes the innermost win (an entry is never
+ * inside a later one). Ranges never contain a table's text: a table inside
+ * an aligned block gets PfTable.align, and its cells have their own align. */
+typedef struct { size_t start, end; int align; } PfAlign;
+
+/* <font color size>, <big>, <small>: size is HTML 1..7 (font size=+n/-n is
+ * relative to 3; big/small are one step from the enclosing size), 0 =
+ * unchanged; color PF_NO_COLOR = unchanged. Sorted like PfAlign (apply in
+ * order, innermost wins). Like Netscape, fonts do not carry into tables:
+ * ranges never contain a table's text. */
+typedef struct { size_t start, end; long color; int size; } PfFont;
+
+typedef struct {
+    int  parent_cell;          /* index into PfPage.cells of the cell containing this table, -1 top level */
+    int  nrows, ncols;         /* after rowspan/colspan placement */
+    int  width, width_pct;     /* px if >0, else percent if >0 */
+    int  border, cellpadding, cellspacing;   /* -1 absent */
+    long bgcolor;
+    int  align;                /* table align=, else inherited from an enclosing <center>/align block or cell */
+} PfTable;
+
+/* A table cell. Cells are sorted by start (document order; a nested table's
+ * cells come after the cell containing them). The cells of one table are
+ * contiguous text: cell k+1 of a table starts where cell k ends, the
+ * table's text is exactly its cells, it starts at a paragraph start and the
+ * text after it starts a new paragraph. A nested table lies inside its
+ * parent cell's [start,end). */
+typedef struct {
+    int  table;                /* index into PfPage.tables */
+    int  row, col, rowspan, colspan;   /* grid position (HTML table algorithm) */
+    int  align, valign;        /* td align (default <tr align>, else LEFT; th CENTER), valign (default MIDDLE) */
+    int  width, width_pct;
+    long bgcolor;              /* td bgcolor, else its <tr bgcolor>, else PF_NO_COLOR */
+    int  header;               /* th */
+    size_t start, end;         /* one or more whole paragraphs; text[end-1] == '\n'; empty cell = "\n" */
+} PfCell;
+
+#define PF_MAX_IMAGES  300     /* further images are left out */
+#define PF_MAX_TABLES  256     /* further tables are plain flow text */
+#define PF_MAX_CELLS  8192     /* a table that would pass it becomes plain flow text */
+
 typedef struct {
     char   *text;      /* UTF-8 (or the page's own bytes), NUL-terminated */
     size_t  text_len;
@@ -114,11 +188,34 @@ typedef struct {
     int     reader;    /* 1 if reader mode found a main/article and used it */
     PfForm *forms;
     size_t  nforms;
+    /* PF_OPT_LAYOUT only (zero/NULL, body colors PF_NO_COLOR, otherwise) */
+    PfBody   body;
+    PfImage *images;
+    size_t   nimages;
+    PfAlign *aligns;
+    size_t   naligns;
+    PfFont  *fonts;
+    size_t   nfonts;
+    PfTable *tables;
+    size_t   ntables;
+    PfCell  *cells;
+    size_t   ncells;
 } PfPage;
 
 /* Render options */
 #define PF_OPT_READER  1u   /* show only <main> / <article> / role="main" if the
                                page has one, and drop nav/aside/footer */
+#define PF_OPT_LAYOUT  2u   /* classic layout: tables, inline images, colors,
+                               alignment (see above). <br> runs are kept, cells
+                               are not spaced with gaps, images are U+FFFC
+                               placeholders instead of "[image]" links, text
+                               directly inside <table>/<tr> goes before the
+                               table. The text is always valid UTF-8: input
+                               that is not valid UTF-8 is read as
+                               Windows-1252 (whatever the page declares), and
+                               PfImage src/alt, PfBody.background and form
+                               strings are then UTF-8 too. Ignored together
+                               with PF_OPT_READER (reader wins). */
 
 /* Render HTML to readable text and record where links and styled runs are.
  *   - an element stack: <script>, <style>, <head>, <svg>, <select>, <button>,
