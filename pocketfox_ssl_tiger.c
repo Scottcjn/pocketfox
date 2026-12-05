@@ -1,12 +1,13 @@
 /*
  * PocketFox SSL Bridge for PowerPC Tiger
- * With custom entropy source for Tiger compatibility
+ * TLS 1.2 and 1.3 via mbedTLS 4.1 LTS.
  *
- * Build on Tiger:
- *   gcc -arch ppc -std=c99 -O2 -mcpu=7450 -DHAVE_MBEDTLS -DTEST_STANDALONE \
- *       -I./mbedtls-2.28.8/include -o pocketfox_ssl \
- *       pocketfox_ssl_tiger.c \
- *       -L./mbedtls-2.28.8/library -lmbedtls -lmbedx509 -lmbedcrypto
+ * Randomness comes from mbedTLS's PSA crypto layer, which reads the OS
+ * random source (/dev/urandom on Mac OS X). If it cannot, psa_crypto_init()
+ * fails and PocketFox refuses to make TLS connections; there is no weaker
+ * fallback.
+ *
+ * Build: see build_mbedtls_tiger.sh (mbedTLS) and build_browser.sh.
  */
 
 #include <stdio.h>
@@ -15,13 +16,10 @@
 #include <stdint.h>
 #include <time.h>
 #include <unistd.h>
-#include <fcntl.h>
-#include <sys/time.h>
 
 #ifdef HAVE_MBEDTLS
+#include "psa/crypto.h"
 #include "mbedtls/ssl.h"
-#include "mbedtls/entropy.h"
-#include "mbedtls/ctr_drbg.h"
 #include "mbedtls/x509_crt.h"
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/error.h"
@@ -31,40 +29,6 @@
 #endif
 
 /* ============================================
- * Tiger-compatible entropy source
- * Uses /dev/urandom with time fallback
- * ============================================ */
-
-static int tiger_entropy_source(void *data, unsigned char *output, size_t len, size_t *olen) {
-    (void)data;
-
-    /* Try /dev/urandom first */
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        ssize_t n = read(fd, output, len);
-        close(fd);
-        if (n > 0) {
-            *olen = (size_t)n;
-            return 0;
-        }
-    }
-
-    /* Fallback: time-based entropy (less secure but works) */
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-
-    uint32_t seed = (uint32_t)(tv.tv_sec ^ tv.tv_usec ^ getpid());
-
-    for (size_t i = 0; i < len; i++) {
-        seed = seed * 1103515245 + 12345;
-        output[i] = (unsigned char)(seed >> 16);
-    }
-
-    *olen = len;
-    return 0;
-}
-
-/* ============================================
  * SSL Context for Tiger
  * ============================================ */
 
@@ -72,8 +36,6 @@ typedef struct PocketFoxSSL {
 #ifdef HAVE_MBEDTLS
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config conf;
-    mbedtls_entropy_context entropy;
-    mbedtls_ctr_drbg_context ctr_drbg;
     mbedtls_x509_crt cacert;
     mbedtls_net_context server_fd;
 #endif
@@ -102,9 +64,24 @@ int pocketfox_ssl_get_insecure(void) {
     return g_insecure_mode;
 }
 
+/* Start the crypto subsystem. Safe to call more than once. Returns 0 on
+ * success, -1 if no secure random source is available (TLS then refuses
+ * to connect). */
+static int crypto_start(void) {
+#ifdef HAVE_MBEDTLS
+    return psa_crypto_init() == PSA_SUCCESS ? 0 : -1;
+#else
+    return 0;
+#endif
+}
+
 int pocketfox_ssl_init(void) {
     if (g_ssl_initialized) return 0;
-    printf("[PocketFox] Initializing mbedTLS for Tiger...\n");
+    if (crypto_start() != 0) {
+        printf("[PocketFox] ERROR: crypto init failed (no secure random "
+               "source); HTTPS is disabled.\n");
+        return -1;
+    }
     g_ssl_initialized = 1;
     printf("[PocketFox] SSL subsystem ready\n");
     return 0;
@@ -119,34 +96,20 @@ PocketFoxSSL* pocketfox_ssl_new(void) {
     if (!ctx) return NULL;
 
 #ifdef HAVE_MBEDTLS
+    int ret;
     mbedtls_ssl_init(&ctx->ssl);
     mbedtls_ssl_config_init(&ctx->conf);
-    mbedtls_entropy_init(&ctx->entropy);
-    mbedtls_ctr_drbg_init(&ctx->ctr_drbg);
     mbedtls_x509_crt_init(&ctx->cacert);
     mbedtls_net_init(&ctx->server_fd);
 
-    /* Add Tiger-compatible entropy source */
-    int ret = mbedtls_entropy_add_source(&ctx->entropy, tiger_entropy_source,
-                                         NULL, 32, MBEDTLS_ENTROPY_SOURCE_STRONG);
-    if (ret != 0) {
-        printf("[PocketFox] Warning: entropy source add failed\n");
-    }
-
-    /* Seed the RNG */
-    const char *pers = "pocketfox_tiger";
-    ret = mbedtls_ctr_drbg_seed(&ctx->ctr_drbg, mbedtls_entropy_func,
-                                &ctx->entropy,
-                                (const unsigned char *)pers,
-                                strlen(pers));
-    if (ret != 0) {
+    /* Every failure below leaves ctx->initialized == 0, so
+     * pocketfox_ssl_connect() refuses and last_error says why. */
+    if (crypto_start() != 0) {
         snprintf(ctx->last_error, sizeof(ctx->last_error),
-                 "RNG seed failed: -0x%04x", -ret);
-        printf("[PocketFox] %s\n", ctx->last_error);
-        /* Don't fail - continue with what we have */
+                 "Crypto init failed: no secure random source");
+        return ctx;
     }
 
-    /* Setup SSL config */
     ret = mbedtls_ssl_config_defaults(&ctx->conf,
                                       MBEDTLS_SSL_IS_CLIENT,
                                       MBEDTLS_SSL_TRANSPORT_STREAM,
@@ -198,12 +161,12 @@ PocketFoxSSL* pocketfox_ssl_new(void) {
             mbedtls_ssl_conf_authmode(&ctx->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
         }
     }
-    mbedtls_ssl_conf_rng(&ctx->conf, mbedtls_ctr_drbg_random, &ctx->ctr_drbg);
 
     ret = mbedtls_ssl_setup(&ctx->ssl, &ctx->conf);
     if (ret != 0) {
         snprintf(ctx->last_error, sizeof(ctx->last_error),
                  "SSL setup failed: -0x%04x", -ret);
+        return ctx;
     }
 #endif
 
@@ -216,8 +179,6 @@ void pocketfox_ssl_free(PocketFoxSSL* ctx) {
 #ifdef HAVE_MBEDTLS
     mbedtls_ssl_free(&ctx->ssl);
     mbedtls_ssl_config_free(&ctx->conf);
-    mbedtls_entropy_free(&ctx->entropy);
-    mbedtls_ctr_drbg_free(&ctx->ctr_drbg);
     mbedtls_x509_crt_free(&ctx->cacert);
     mbedtls_net_free(&ctx->server_fd);
 #endif
@@ -225,7 +186,14 @@ void pocketfox_ssl_free(PocketFoxSSL* ctx) {
 }
 
 int pocketfox_ssl_connect(PocketFoxSSL* ctx, const char* hostname, int port) {
-    if (!ctx || !ctx->initialized) return -1;
+    if (!ctx) return -1;
+    if (!ctx->initialized) {
+        if (ctx->last_error[0] == '\0') {
+            snprintf(ctx->last_error, sizeof(ctx->last_error),
+                     "TLS is not available");
+        }
+        return -1;
+    }
 
     strncpy(ctx->hostname, hostname, sizeof(ctx->hostname) - 1);
     ctx->port = port;
@@ -311,10 +279,14 @@ int pocketfox_ssl_read(PocketFoxSSL* ctx, unsigned char* buf, size_t len) {
     if (!ctx || !ctx->is_connected) return -1;
 #ifdef HAVE_MBEDTLS
     int ret;
+    /* A TLS 1.3 server may send session tickets at any time after the
+     * handshake; mbedTLS reports each one as RECEIVED_NEW_SESSION_TICKET.
+     * PocketFox does not resume sessions, so just keep reading. */
     do {
         ret = mbedtls_ssl_read(&ctx->ssl, buf, len);
     } while (ret == MBEDTLS_ERR_SSL_WANT_READ ||
-             ret == MBEDTLS_ERR_SSL_WANT_WRITE);
+             ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
+             ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET);
     return ret;
 #else
     return -1;

@@ -5,7 +5,7 @@
 # Builds the PocketFox GUI browser for PowerPC Tiger / Leopard.
 #
 # Prerequisites:
-#   - mbedTLS 2.28.x static libraries built (see build_pocketfox.sh mbedtls)
+#   - mbedTLS 4.1 built with ./build_mbedtls_tiger.sh
 #   - gcc with Cocoa framework support
 #
 # Usage:
@@ -29,15 +29,11 @@ if [ -n "$1" ]; then
     MBEDTLS="$1"
 elif [ -d "./pocketfox-build/mbedtls-install" ]; then
     MBEDTLS="./pocketfox-build/mbedtls-install"
-elif [ -d "./mbedtls-2.28.8" ]; then
-    MBEDTLS="./mbedtls-2.28.8"
-elif [ -d "../mbedtls-2.28.8" ]; then
-    MBEDTLS="../mbedtls-2.28.8"
 fi
 
 if [ -z "$MBEDTLS" ]; then
     echo "[PocketFox] ERROR: Cannot find mbedTLS. Build it first with:"
-    echo "  ./build_pocketfox.sh mbedtls"
+    echo "  ./build_mbedtls_tiger.sh"
     echo "Or pass the path: ./build_browser.sh /path/to/mbedtls"
     exit 1
 fi
@@ -52,12 +48,14 @@ else
     exit 1
 fi
 
-if [ -f "$MBEDTLS/lib/libmbedtls.a" ]; then
+if [ -f "$MBEDTLS/lib/libtfpsacrypto.a" ]; then
     MBEDTLS_LIB="$MBEDTLS/lib"
-elif [ -f "$MBEDTLS/library/libmbedtls.a" ]; then
-    MBEDTLS_LIB="$MBEDTLS/library"
+elif [ -f "$MBEDTLS/lib/libmbedcrypto.a" ] || [ -f "$MBEDTLS/library/libmbedcrypto.a" ]; then
+    echo "[PocketFox] ERROR: $MBEDTLS is mbedTLS 2.x/3.x; PocketFox 3 needs mbedTLS 4.1."
+    echo "  Build it with ./build_mbedtls_tiger.sh"
+    exit 1
 else
-    echo "[PocketFox] ERROR: Cannot find libmbedtls.a at $MBEDTLS"
+    echo "[PocketFox] ERROR: Cannot find libtfpsacrypto.a in $MBEDTLS/lib"
     exit 1
 fi
 
@@ -85,7 +83,7 @@ case "$MACHINE" in
 esac
 
 CFLAGS="-O2 $ARCH_FLAGS -DHAVE_MBEDTLS -I$MBEDTLS_INC"
-LDFLAGS="-L$MBEDTLS_LIB -lmbedtls -lmbedx509 -lmbedcrypto -framework Cocoa"
+LDFLAGS="-L$MBEDTLS_LIB -lmbedtls -lmbedx509 -ltfpsacrypto -framework Cocoa"
 
 echo "Compiling pocketfox_ssl_tiger.c..."
 $CC $CFLAGS -std=c99 -c pocketfox_ssl_tiger.c -o pocketfox_ssl_tiger.o
