@@ -1,0 +1,56 @@
+Local changes to QuickJS 2026-06-04 (commit 3d5e064e9dd67c70f7962836505a7fa067bf0a4e)
+==================================================================================
+
+Every other file in this directory is byte-identical to upstream.
+
+Patch 1 - quickjs.c: let the build switch Atomics off (-DCONFIG_NO_ATOMICS)
+---------------------------------------------------------------------------
+Why: upstream defines CONFIG_ATOMICS on every platform except Emscripten.
+That pulls in <stdatomic.h>, _Atomic and pthread condition variables.
+Apple gcc 4.0 (Tiger) and gcc 4.2 (Leopard) have no <stdatomic.h> and no
+_Atomic, so quickjs.c cannot compile there. PocketFox runs one engine per
+page on one thread and has no workers, so Atomics is not needed.
+Effect: with -DCONFIG_NO_ATOMICS the global "Atomics" object is absent and
+the engine needs no pthread or atomic support. Without the define the file
+behaves exactly as upstream.
+
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -68,7 +68,9 @@
+ 
+ /* define to include Atomics.* operations which depend on the OS
+    threads */
+-#if !defined(__EMSCRIPTEN__)
++/* PocketFox patch 1: allow -DCONFIG_NO_ATOMICS (no <stdatomic.h>/_Atomic
++   on Apple gcc 4.0/4.2; see PATCHES.txt) */
++#if !defined(__EMSCRIPTEN__) && !defined(CONFIG_NO_ATOMICS)
+ #define CONFIG_ATOMICS
+ #endif
+ 
+
+Not patched (left as upstream on purpose)
+-----------------------------------------
+- "#pragma GCC diagnostic push/pop" in quickjs.c (gcc >= 4.6): older gcc
+  ignores unknown pragmas, at most with a warning.
+- The anonymous struct/union in JSVarRef: a GNU extension gcc 4.0 accepts
+  in -std=gnu99 mode.
+
+Patch 2 - quickjs.c js_create_function: stop on a failed bytecode buffer
+-------------------------------------------------------------------------
+Why: when the memory limit refuses an allocation while a function is being
+compiled, the bytecode DynBuf is left truncated (dbuf_error set) but
+js_create_function went on to resolve_variables(), which walks the truncated
+bytecode and crashed (segfault in find_private_class_field_all, found by the
+PocketFox jsdom tests compiling scripts on a nearly full 5-12 MB heap).
+Change: check dbuf_error(&fd->byte_code) before the first bytecode walk
+(the DUMP_BYTECODE pass-1 dump and resolve_variables); throw out of memory.
+
+--- a/quickjs.c
++++ b/quickjs.c
+@@ js_create_function
++    if (dbuf_error(&fd->byte_code)) {
++        JS_ThrowOutOfMemory(ctx);
++        goto fail;
++    }
+     if (resolve_variables(ctx, fd))
+         goto fail;

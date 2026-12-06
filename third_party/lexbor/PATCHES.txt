@@ -1,0 +1,21 @@
+Local changes to lexbor v3.0.1 (commit 7e278c0188489bfce6b71ced0cc900cbb31e6244)
+
+None. Every file under source/ and LICENSE, NOTICE, README.md, version is
+byte-for-byte the upstream v3.0.1 file (checked with diff -r against the
+unpacked tarball on 2026-12-05).
+
+Build notes that are NOT patches (they live in ../../build_dom.sh):
+  -std=gnu99            required; the code is C99 and uses no C11 feature.
+  -DLEXBOR_STATIC       turns off shared-library export decoration.
+  -fno-strict-aliasing  precaution for gcc 4.0 / 4.2.
+
+One upstream behaviour worked around in pocketfox_dom.c instead of patched:
+  lxb_css_selectors_parse() creates a memory pool when the parser has none
+  and leaves parser->memory pointing at it after the selector list (and the
+  pool) is destroyed, so the same parser cannot parse a second selector
+  (heap-use-after-free, found with AddressSanitizer). pocketfox_dom.c gives
+  the parser a pool that PfDoc owns (lxb_css_parser_memory_set) and empties
+  it after each query.
+
+If a patch ever becomes necessary for gcc 4.0 on the Macs, record here: the
+file, the reason, and a unified diff.
