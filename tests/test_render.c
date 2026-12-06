@@ -915,6 +915,10 @@ int main(void) {
     expect_page("<svg><text>no</text></svg><button>no</button>yes", 0, "no", 0,
                 "svg and button produce no text");
     expect_page("<noscript>needs js</noscript>", 0, "needs js", 1, "<noscript> shown (no JS here)");
+    expect_page("<noscript>needs js</noscript>yes", PF_OPT_SCRIPTED, "needs js", 0,
+                "<noscript> hidden once scripts ran");
+    expect_page("<noscript>needs js</noscript>yes", PF_OPT_SCRIPTED | PF_OPT_LAYOUT, "yes", 1,
+                "text after <noscript> still shown (scripted, layout)");
     expect_page("<!-- <p>no</p> -->yes", 0, "no", 0, "comments skipped");
     expect_page("<script>if (a<b) document.write('</scr'+'ipt>no');</script>yes", 0, "no", 0,
                 "script skipped to its real close tag");

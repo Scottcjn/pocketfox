@@ -7,8 +7,9 @@ or 10.5 Leopard. It speaks current HTTPS (TLS 1.2 and 1.3) through its own
 embedded mbedTLS, because the TLS in those systems cannot talk to most of
 today's web.
 
-PocketFox has no JavaScript engine. That is on purpose. It renders a page as
-styled text with clickable links, and it uses little memory and CPU.
+PocketFox renders a page as styled text with clickable links, and it uses
+little memory and CPU. Pages with scripts are drawn at once without them,
+then again after their JavaScript has run (QuickJS, on a background thread).
 
 ## Status
 
@@ -37,6 +38,12 @@ the page's own background. The 1996 Space Jam website, over TLS 1.3:
 Hacker News, a table layout from 2007, drawn the same way:
 
 ![Hacker News on a Power Mac G5](docs/screens/hackernews-classic-g5.png)
+
+A JavaScript test page after its scripts ran: text and list items made by
+script, a timer, XMLHttpRequest and `fetch()` results, and a link whose
+`onclick` cancelled it:
+
+![JavaScript test page on a Power Mac G5](docs/screens/javascript-test-g5.png)
 
 Downloads (Window > Downloads, Option-Cmd-L): pause, resume, and pick up
 where they stopped after a dropped connection or a Quit:
@@ -96,7 +103,9 @@ Find (Cmd-F) and text size:
   Bad certificates are refused: expired, wrong host, self-signed, and
   untrusted root (tested with badssl.com). See
   [Certificate Verification](#certificate-verification).
-- No JavaScript.
+- JavaScript (View > Run JavaScript, on by default) gets no cookies
+  (`document.cookie` is empty) and can only read its own site with
+  XMLHttpRequest and `fetch()`; a request redirected to another site fails.
 - Cookies follow RFC 6265 rules. They are saved at quit with mode 0600.
   View > Clear Cookies removes them.
 - Images are fetched without cookies.
@@ -113,8 +122,17 @@ Find (Cmd-F) and text size:
     valign, pictures loaded automatically (300 per page, 8 MB), `<center>`,
     `<font>` sizes and colors, `<body>` colors and tiled background.
   - Modern layout for HTML5 pages.
-  - Pages built entirely by JavaScript get their `<noscript>` content and a
-    plain note saying so.
+  - Pages built entirely by JavaScript are drawn once their scripts have
+    run. If one still shows little, a plain note says so.
+- JavaScript: the page's scripts, timers, XMLHttpRequest, `fetch()`,
+  `alert`/`confirm`/`prompt` (5 per page), and clicks: a link's `onclick`
+  can cancel it, and `javascript:` links run. The page is drawn again when
+  scripts change it, at most once a second. Each script, timer or event
+  gets 3 seconds and the page 32 MB. Not yet: CSS layout from scripts
+  (`getComputedStyle`, element sizes), forms sent by script, cookies and
+  saved `localStorage` for scripts, request headers set by scripts, and
+  methods other than GET and POST. Measured on the G5: 11-23 MB of memory
+  for the test page, Hacker News and Wikipedia.
 - Tap-to-load images: pages show "[image]" controls, and an image loads when
   you click it. Images are decoded straight to window size, at most 640 px
   wide. One 500x743, 104 KB photo raised memory by about 1.3 MB.

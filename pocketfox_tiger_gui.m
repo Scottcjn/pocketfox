@@ -30,6 +30,10 @@
 #import "pocketfox_downloads.h"
 #import "pocketfox_layout.h"
 #include "pocketfox_detect.h"
+#include "pocketfox_dom.h"
+#include "pocketfox_js.h"      /* PF_JS_CONSOLE_* levels */
+#include "pocketfox_jsdom.h"
+#include <pthread.h>
 
 /* Forward declarations from pocketfox_ssl_tiger.c */
 extern int pocketfox_ssl_init(void);
@@ -237,6 +241,59 @@ typedef struct {
     HttpResponse *resp;
 } PfLoad;
 
+/* ---- JavaScript: one scripted page per window ----
+ *
+ * A page is first drawn from its HTML as before. If it has scripts, a
+ * background thread parses it into a document, runs the scripts
+ * (pocketfox_jsdom) and hands the page to the main thread, which from then
+ * on owns it: timers (one NSTimer), XMLHttpRequest/fetch results, clicks,
+ * and a redraw from the document whenever scripts change it. */
+#define PF_HREF_JS "pocketfox-js:"    /* + index into PfScript.links */
+
+@class PfBrowser;
+typedef struct PfScript {
+    PfBrowser    *b;            /* not retained: the browser owns this */
+    int           serial;       /* the browser's jsSerial for this page */
+    volatile int  cancel;       /* page gone: script fetches give up */
+    int           onMain;       /* the main thread owns the page now */
+    int           inCall;       /* inside a pf_jsdom_* call (main thread) */
+    int           dead;         /* torn down during a call: free after it */
+    PfDoc        *doc;
+    PfJsPage     *page;
+    char         *html;         /* loader thread input, freed by the thread */
+    size_t        html_len;
+    char          base[2048];
+    char          charset[48];
+    int           vw, vh;       /* viewport for window.innerWidth/Height */
+    int           ran;          /* scripts run by pf_jsdom_run_scripts */
+    unsigned long errors;       /* uncaught script errors */
+    int           dialogs;      /* alert/confirm/prompt shown (capped) */
+    char         *prompt;       /* prompt() answer, kept until the next one */
+    char         *navURL;       /* location.href = ...: acted on after the call */
+    int           navReplace;
+    int           histDelta;    /* history.back()/forward() */
+    int           submits;      /* form.submit() calls (not supported yet) */
+    int           dirty;        /* the document changed: draw it again */
+    PfNode      **links;        /* the drawn page's <a href> elements ... */
+    char        **hrefs;        /* ... and their real href values */
+    size_t        nlinks;
+    NSMutableArray *early;      /* network results that came before onMain */
+} PfScript;
+
+/* One XMLHttpRequest / fetch() on its own thread. */
+typedef struct {
+    int           serial, id;
+    volatile int  cancel;
+    int           post;         /* else GET */
+    int           same_origin;
+    char          url[2048];
+    char          origin[300];
+    char          ctype[256];
+    char         *body;
+    size_t        body_len;
+    HttpResponse *resp;
+} PfNetJob;
+
 /* ~/Library/Application Support/PocketFox/<name> (folder made if needed). */
 static NSString *support_file(NSString *name) {
     NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:
@@ -256,6 +313,7 @@ static int             g_layout = 1;       /* classic layout (tables, images, co
                                               Reader Mode leaves alone */
 /* View > Page Style: 0 Automatic (detect each page), 1 Classic, 2 Modern */
 static int             g_pageStyle = 0;
+static int             g_runJS = 1;        /* View > Run JavaScript */
 static NSMutableArray *g_browsers;         /* every open browser window's controller */
 
 /* One browser window: its page, its Back/Forward list, its loads. */
@@ -287,6 +345,17 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     char          pageURL[2048];
     int           loadGen;      /* bumped per navigation; stale results are dropped */
     NSString     *lastStyle;    /* how the shown page was drawn: "Classic layout"... */
+    int           lastDetStyle; /* PF_STYLE_* the shown page was detected as */
+    unsigned      lastScripts;  /* <script> elements in it */
+    int           renderSeq;    /* bumped per drawing: image results for an older one are dropped */
+    NSMutableDictionary *imgCache; /* this page's decoded layout images, for redraws */
+    PfScript     *js;           /* the shown page's scripts, or NULL */
+    int           jsSerial;     /* bumped per scripted page; older results are dropped */
+    NSTimer      *jsTimer;
+    NSMutableArray *netJobs;    /* NSValue(PfNetJob *) in flight */
+    BOOL          jsRender;     /* showRenderedHTML is drawing the scripted document */
+    BOOL          renderPending;
+    double        lastJsRender;
 }
 + (PfBrowser *)openWindowWithURL:(NSString *)url;
 + (void)refreshAllBookmarkMenus;
@@ -335,6 +404,23 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
 - (void)stopAction:(id)sender;
 - (void)showResponse:(HttpResponse *)resp push:(BOOL)push requested:(const char *)requested
                 note:(NSString *)note seconds:(double)secs;
+- (void)followURL:(NSString *)url;
+- (void)jsStart:(HttpResponse *)resp;
+- (void)jsTeardown;
+- (void)jsFree:(PfScript *)s;
+- (BOOL)jsAfterCall;
+- (void)jsArmTimer;
+- (void)jsRenderNow;
+- (void)jsClickLink:(unsigned long)n;
+- (void)jsThread:(NSValue *)v;
+- (void)jsScriptsDone:(NSValue *)v;
+- (void)jsTimerFired:(NSTimer *)t;
+- (void)jsDialog:(NSMutableDictionary *)d;
+- (void)jsStartNet:(NSValue *)v;
+- (void)jsNetThread:(NSValue *)v;
+- (void)jsNetDone:(NSValue *)v;
+- (void)jsDeliver:(PfNetJob *)j;
+- (void)jsCancelNet:(NSArray *)a;
 @end
 
 @implementation PfBrowser
@@ -436,6 +522,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
         currentLoad = NULL;
     }
     loadGen++;
+    [self jsTeardown];           /* its timer holds this object */
     [throbber setSpinning:NO];   /* its timer holds the view */
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
     [contentView setDelegate:nil];
@@ -445,6 +532,9 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
 }
 
 - (void)dealloc {
+    [self jsTeardown];
+    [netJobs release];
+    [imgCache release];
     [lastStyle release];
     [backBtn release];
     [fwdBtn release];
@@ -721,6 +811,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
 
 /* The start page (also Home). */
 - (void)showWelcome {
+    [self jsTeardown];
     [contentView setBackgroundColor:RETRO ? pf_skin_page_color() : [NSColor whiteColor]];
     [contentView setString:
         @"   ____            _        _   _____          \n"
@@ -794,6 +885,7 @@ typedef struct {
     char           url[2048];
     char           link[2100];     /* the placeholder's link value, to find it again */
     int            gen;            /* loadGen when started: page still showing? */
+    int            rseq;           /* renderSeq when started: same drawing of it? */
     int            maxpx;          /* longest side to decode to */
     volatile int   cancel;
     unsigned char *rgba;           /* premultiplied RGBA, w*h*4 */
@@ -953,6 +1045,7 @@ static NSString *kb(size_t n) {
         BOOL stopped = resp && strcmp(resp->error, "Stopped") == 0;
         /* A stopped load leaves the old page in place. */
         if (!stopped) {
+            [self jsTeardown];
             [contentView setBackgroundColor:RETRO ? pf_skin_page_color() : [NSColor whiteColor]];
             [contentView setString:resp ? [NSString stringWithFormat:@"Error: %s", resp->error]
                                         : @"Error: out of memory"];
@@ -960,6 +1053,10 @@ static NSString *kb(size_t n) {
         [self setStatus:stopped ? @"Stopped" : @"Failed"];
         return;
     }
+
+    /* A new page: the old one's scripts and pictures go. */
+    [self jsTeardown];
+    [imgCache removeAllObjects];
 
     /* Update URL bar with final URL (after redirects) */
     {
@@ -989,6 +1086,7 @@ static NSString *kb(size_t n) {
     } else {
         nlinks = [self showRenderedHTML:resp->body length:resp->body_len
                                 baseURL:resp->final_url];
+        [self jsStart:resp];
     }
     [contentView scrollRangeToVisible:NSMakeRange(0, 0)];
 
@@ -1007,6 +1105,7 @@ static NSString *kb(size_t n) {
     if (!viewSource && lastStyle) status = [status stringByAppendingFormat:@" | %@", lastStyle];
     if (note) status = [status stringByAppendingFormat:@" | %@", note];
     else status = [status stringByAppendingFormat:@" | %.1f s", secs];
+    if (js) status = [status stringByAppendingString:@" | running scripts..."];
     [self setStatus:status];
 
     if (push) {
@@ -1061,17 +1160,27 @@ static NSFont *font_for_style(unsigned style) {
      * it leaves alone is drawn as its era drew it. */
     PfDetect det;
     BOOL classic;
+    /* The document scripts made from the page: <noscript> hidden, and drawn
+     * in the style the page was first detected as (a page that needed
+     * JavaScript is detected again, now that it has run). */
+    unsigned so = jsRender ? PF_OPT_SCRIPTED : 0;
+    renderSeq++;
     pf_detect_page(body, len, &det);
+    if (jsRender && lastDetStyle != PF_STYLE_SCRIPT) det.style = lastDetStyle;
+    if (!jsRender) {
+        lastDetStyle = det.style;
+        lastScripts = det.scripts;
+    }
     if (g_pageStyle == 1) det.style = PF_STYLE_CLASSIC;
     else if (g_pageStyle == 2) det.style = PF_STYLE_MODERN;
     classic = g_layout && det.style == PF_STYLE_CLASSIC;
     if (classic && !g_readerMode) {
-        page = pf_render_page_opts(body, len, PF_OPT_LAYOUT);
+        page = pf_render_page_opts(body, len, PF_OPT_LAYOUT | so);
         layout = page != NULL;
     } else {
-        page = pf_render_page_opts(body, len, g_readerMode ? PF_OPT_READER : 0);
+        page = pf_render_page_opts(body, len, (g_readerMode ? PF_OPT_READER : 0) | so);
         if (classic && page && !page->reader) {
-            PfPage *lp = pf_render_page_opts(body, len, PF_OPT_LAYOUT);
+            PfPage *lp = pf_render_page_opts(body, len, PF_OPT_LAYOUT | so);
             if (lp) { pf_page_free(page); page = lp; layout = YES; }
         }
     }
@@ -1170,12 +1279,21 @@ static NSFont *font_for_style(unsigned style) {
                 }
             }
             for (k = 0; k < page->nlinks; k++) {
-                char absurl[2048];
+                char absurl[2048], vis[2048];
+                const char *visKey = NULL;   /* the URL that decides "visited" */
                 NSString *target;
                 if (ln[k] == 0 || st[k] + ln[k] > textLen) continue;
                 const char *href = page->links[k].href;
-                size_t fl = strlen(PF_HREF_FORM), il = strlen(PF_HREF_IMAGE);
-                if (strncmp(href, PF_HREF_FORM, fl) == 0) {
+                size_t fl = strlen(PF_HREF_FORM), il = strlen(PF_HREF_IMAGE),
+                       jl = strlen(PF_HREF_JS);
+                if (strncmp(href, PF_HREF_JS, jl) == 0) {
+                    /* a link of the scripted page: clicks go to its scripts first */
+                    unsigned long n = strtoul(href + jl, NULL, 10);
+                    snprintf(absurl, sizeof(absurl), "%s", href);
+                    if (js && n < js->nlinks &&
+                        pf_resolve_url(base, js->hrefs[n], vis, sizeof(vis)) == PF_URL_OK)
+                        visKey = vis;
+                } else if (strncmp(href, PF_HREF_FORM, fl) == 0) {
                     snprintf(absurl, sizeof(absurl), "%s", href);     /* index into formPage->forms */
                 } else if (strncmp(href, PF_HREF_IMAGE, il) == 0) {
                     char img[2048];
@@ -1188,7 +1306,8 @@ static NSFont *font_for_style(unsigned style) {
                 if (!target) continue;
                 [as addAttributes:[NSDictionary dictionaryWithObjectsAndKeys:
                                       target, NSLinkAttributeName,
-                                      [visited containsObject:target]
+                                      [visited containsObject:visKey ? [NSString stringWithUTF8String:visKey]
+                                                                     : target]
                                           ? (vlinkC ? vlinkC : RETRO ? pf_skin_visited_color()
                                                                      : [NSColor blueColor])
                                           : (linkC ? linkC : RETRO ? pf_skin_link_color()
@@ -1214,10 +1333,21 @@ static NSFont *font_for_style(unsigned style) {
     if (det.style == PF_STYLE_SCRIPT) {
         /* Built by JavaScript: show what the page offers without it
          * (<noscript>, if any), then say plainly why it is thin. */
-        NSString *why = [NSString stringWithFormat:
-            @"%@This page is built by JavaScript (%s), which PocketFox does not run. "
-            @"Try the site's mobile, \"lite\" or \"basic HTML\" version.\n",
-            [[as string] length] ? @"\n\n" : @"", det.reason];
+        NSString *why;
+        if (jsRender)
+            why = [NSString stringWithFormat:
+                @"%@PocketFox ran this page's JavaScript, but the page still shows little "
+                @"(%s): it may need features PocketFox does not have yet. "
+                @"Try the site's mobile, \"lite\" or \"basic HTML\" version.\n",
+                [[as string] length] ? @"\n\n" : @"", det.reason];
+        else if (g_runJS)
+            why = [NSString stringWithFormat:@"%@Running this page's JavaScript (%s)...\n",
+                [[as string] length] ? @"\n\n" : @"", det.reason];
+        else
+            why = [NSString stringWithFormat:
+                @"%@This page is built by JavaScript (%s), and running JavaScript is turned off "
+                @"(View menu). Try the site's mobile, \"lite\" or \"basic HTML\" version.\n",
+                [[as string] length] ? @"\n\n" : @"", det.reason];
         NSDictionary *wa = [NSDictionary dictionaryWithObjectsAndKeys:
             [NSFont systemFontOfSize:ZOOM(12)], NSFontAttributeName,
             [NSColor grayColor], NSForegroundColorAttributeName, nil];
@@ -1231,7 +1361,7 @@ static NSFont *font_for_style(unsigned style) {
         [self loadLayoutImages:layoutImages background:page->body.background base:base];
 
     /* Keep the page while it has forms: a click on one reads its fields. */
-    snprintf(pageURL, sizeof(pageURL), "%s", base);
+    if (base != pageURL) snprintf(pageURL, sizeof(pageURL), "%s", base);
     pf_page_free(formPage);
     formPage = NULL;
     if (page->nforms > 0) formPage = page;
@@ -1244,7 +1374,6 @@ static NSFont *font_for_style(unsigned style) {
 - (BOOL)textView:(NSTextView *)tv clickedOnLink:(id)link atIndex:(unsigned)charIndex {
     NSString *url = [link isKindOfClass:[NSURL class]] ? [(NSURL *)link absoluteString]
                                                        : [link description];
-    char real[2048];
     if (!url || [url length] == 0) return NO;
     if ([url hasPrefix:@PF_HREF_FORM]) {
         [self submitForm:[[url substringFromIndex:[@PF_HREF_FORM length]] intValue]];
@@ -1254,6 +1383,17 @@ static NSFont *font_for_style(unsigned style) {
         [self loadImage:url];
         return YES;
     }
+    if ([url hasPrefix:@PF_HREF_JS]) {
+        [self jsClickLink:strtoul([url UTF8String] + strlen(PF_HREF_JS), NULL, 10)];
+        return YES;
+    }
+    [self followURL:url];
+    return YES;
+}
+
+/* Go to an http(s) link the user clicked (Cmd: in a new window). */
+- (void)followURL:(NSString *)url {
+    char real[2048];
     /* Search result links go through a click-tracking redirect; go
      * straight to the destination (one HTTPS request saved). */
     if (pf_unwrap_redirect([url UTF8String], real, sizeof(real))) {
@@ -1263,11 +1403,10 @@ static NSFont *font_for_style(unsigned style) {
     /* Cmd-click: open in a new window, keep this page. */
     if ([[NSApp currentEvent] modifierFlags] & NSCommandKeyMask) {
         [PfBrowser openWindowWithURL:url];
-        return YES;
+        return;
     }
     viewSource = 0;
     [self navigateTo:url pushHistory:YES];
-    return YES;
 }
 
 /* ---- Search forms ---- */
@@ -1674,6 +1813,7 @@ done:
     strcpy(job->link, lv);
     snprintf(job->url, sizeof(job->url), "%s", lv + strlen(PF_HREF_IMAGE));
     job->gen = loadGen;
+    job->rseq = renderSeq;
     /* Never decode more pixels than the window can show (and at most 640):
      * a 4000x3000 photo would be 48 MB of RAM at full size. */
     job->maxpx = (int)(width - 30);
@@ -1794,7 +1934,8 @@ static NSImage *job_image(PfImageJob *job, float w, float h) {
     for (i = 0; i < [jobs count]; i++) {
         NSValue *v = [jobs objectAtIndex:i];
         PfImageJob *job = (PfImageJob *)[v pointerValue];
-        if (job->gen != loadGen || total >= LAYOUT_IMAGE_BYTES) {   /* page gone, or enough */
+        if (job->gen != loadGen || job->rseq != renderSeq ||
+            total >= LAYOUT_IMAGE_BYTES) {   /* page gone (or redrawn), or enough */
             job->gen = -1;
         } else {
             fetch_and_decode(job);
@@ -1808,17 +1949,21 @@ static NSImage *job_image(PfImageJob *job, float w, float h) {
 
 - (void)layoutImageDone:(NSValue *)v {
     PfImageJob *job = (PfImageJob *)[v pointerValue];
-    if (job->gen == loadGen && job->rgba) {
+    if (job->gen == loadGen && job->rseq == renderSeq && job->rgba) {
         float w = job->dispw > 0 ? job->dispw : job->w;
         float h = job->disph > 0 ? job->disph : job->h;
         if (job->dispw > 0 && job->disph <= 0) h = job->h * w / job->w;   /* keep the shape */
         if (job->disph > 0 && job->dispw <= 0) w = job->w * h / job->h;
-        if (job->background) {
-            NSImage *img = job_image(job, job->w, job->h);
-            if (img) [contentView setBackgroundColor:[NSColor colorWithPatternImage:img]];
-        } else {
-            NSImage *img = job_image(job, w, h);
-            if (img) pf_layout_set_image([contentView textStorage], job->pos, img);
+        NSImage *img = job->background ? job_image(job, job->w, job->h) : job_image(job, w, h);
+        if (img && job->background)
+            [contentView setBackgroundColor:[NSColor colorWithPatternImage:img]];
+        else if (img)
+            pf_layout_set_image([contentView textStorage], job->pos, img);
+        /* kept for redraws of a scripted page */
+        if (img && js) {
+            if (!imgCache) imgCache = [[NSMutableDictionary alloc] init];
+            [imgCache setObject:img forKey:[NSString stringWithFormat:@"%d %d %d %s",
+                                    job->background, job->dispw, job->disph, job->url]];
         }
     }
     free(job->rgba);
@@ -1837,10 +1982,26 @@ static NSImage *job_image(PfImageJob *job, float w, float h) {
         if (i < [found count]) src = [[[found objectAtIndex:i] objectForKey:@"src"] UTF8String];
         else src = bg;   /* the background goes last: the pictures matter more */
         if (!src || !src[0] || pf_resolve_url(base, src, abs, sizeof(abs)) != PF_URL_OK) continue;
+        {   /* drawn before (a scripted page's redraw): no need to fetch it again */
+            NSDictionary *d = i < [found count] ? [found objectAtIndex:i] : nil;
+            NSImage *img = [imgCache objectForKey:[NSString stringWithFormat:@"%d %d %d %s",
+                                d == nil, [[d objectForKey:@"w"] intValue],
+                                [[d objectForKey:@"h"] intValue], abs]];
+            if (img && !d) {
+                [contentView setBackgroundColor:[NSColor colorWithPatternImage:img]];
+                continue;
+            }
+            if (img) {
+                pf_layout_set_image([contentView textStorage],
+                                    [[d objectForKey:@"pos"] unsignedLongValue], img);
+                continue;
+            }
+        }
         job = (PfImageJob *)calloc(1, sizeof(PfImageJob));
         if (!job) break;
         snprintf(job->url, sizeof(job->url), "%s", abs);
         job->gen = loadGen;
+        job->rseq = renderSeq;
         if (i < [found count]) {
             NSDictionary *d = [found objectAtIndex:i];
             job->pos = [[d objectForKey:@"pos"] unsignedLongValue];
@@ -1867,7 +2028,7 @@ static NSImage *job_image(PfImageJob *job, float w, float h) {
     NSString *link = [NSString stringWithUTF8String:job->link];
     NSRange found = NSMakeRange(NSNotFound, 0);
 
-    if (job->gen == loadGen && link) {
+    if (job->gen == loadGen && job->rseq == renderSeq && link) {
         /* Find the placeholder again (only the page it was on, unchanged). */
         unsigned i = 0, n = [ts length];
         while (i < n) {
@@ -2058,6 +2219,587 @@ static NSImage *job_image(PfImageJob *job, float w, float h) {
     [urlField selectText:sender];
 }
 
+/* ============================================
+ * JavaScript (see PfScript above)
+ * ============================================ */
+
+static NSString *js_str(const char *c) {
+    NSString *s = c ? [NSString stringWithUTF8String:c] : nil;
+    return s ? s : @"";
+}
+
+/* "scheme://host[:port]" of an http(s) URL, port only when not the default:
+ * the same form pocketfox_jsdom gives as a request's origin. */
+static int js_origin(const char *url, char *out, size_t outsz) {
+    PfURL u;
+    int https;
+    if (!pf_parse_url(url, &u)) return -1;
+    https = strcmp(u.scheme, "https") == 0;
+    if (!https && strcmp(u.scheme, "http") != 0) return -1;
+    if (u.port == (https ? 443 : 80) || u.port <= 0)
+        snprintf(out, outsz, "%s://%s", u.scheme, u.host);
+    else
+        snprintf(out, outsz, "%s://%s:%d", u.scheme, u.host, u.port);
+    return 0;
+}
+
+/* charset=... from a Content-Type value, or "" */
+static void js_charset(const char *ct, char *out, size_t outsz) {
+    const char *p;
+    size_t n = 0;
+    out[0] = '\0';
+    for (p = ct; p && *p; p++) {
+        if (strncasecmp(p, "charset=", 8) == 0) {
+            p += 8;
+            if (*p == '"') p++;
+            while (p[n] && p[n] != '"' && p[n] != ';' && p[n] != ' ' && n + 1 < outsz) n++;
+            memcpy(out, p, n);
+            out[n] = '\0';
+            return;
+        }
+    }
+}
+
+/* -- host callbacks: on the loader thread while the scripts first run, on
+ *    the main thread after that. Requests that change the window are only
+ *    recorded here, and acted on after the pf_jsdom_* call (jsAfterCall). */
+
+static void js_console(void *ctx, int level, const char *msg, size_t len) {
+    PfScript *s = (PfScript *)ctx;
+    if (level == PF_JS_CONSOLE_ERROR) s->errors++;
+    if (level == PF_JS_CONSOLE_ERROR || level == PF_JS_CONSOLE_WARN)
+        fprintf(stderr, "PocketFox [%s] %.*s\n", s->base, (int)(len > 400 ? 400 : len), msg);
+}
+
+static int js_fetch_script(void *ctx, const char *url, char **data, size_t *len) {
+    PfScript *s = (PfScript *)ctx;
+    HttpResponse *r;
+    if (s->cancel) return -1;
+    r = http_fetch_opts(url, 5, &s->cancel, 0);
+    if (!r || r->status_code < 200 || r->status_code >= 300 || r->truncated || !r->body) {
+        http_response_free(r);
+        return -1;
+    }
+    *data = (char *)malloc(r->body_len + 1);
+    if (!*data) { http_response_free(r); return -1; }
+    memcpy(*data, r->body, r->body_len);
+    (*data)[r->body_len] = '\0';
+    *len = r->body_len;
+    http_response_free(r);
+    return 0;
+}
+
+static void js_release(void *ctx, char *data) {
+    (void)ctx;
+    free(data);
+}
+
+static void js_net_request(void *ctx, int id, const PfJsdomRequest *req) {
+    PfScript *s = (PfScript *)ctx;
+    NSAutoreleasePool *pool;
+    PfNetJob *j;
+    const char *h;
+    int post = strcmp(req->method, "POST") == 0;
+    if (!post && strcmp(req->method, "GET") != 0 && strcmp(req->method, "HEAD") != 0) {
+        pf_jsdom_net_done(s->page, id, 0, NULL, NULL, 0, "PocketFox can only send GET and POST requests");
+        return;
+    }
+    j = (PfNetJob *)calloc(1, sizeof(PfNetJob));
+    if (!j || strlen(req->url) >= sizeof(j->url) ||
+        (post && req->body_len && !(j->body = (char *)malloc(req->body_len)))) {
+        if (j) free(j);
+        pf_jsdom_net_done(s->page, id, 0, NULL, NULL, 0, "request too large");
+        return;
+    }
+    j->serial = s->serial;
+    j->id = id;
+    j->post = post;
+    j->same_origin = req->same_origin;
+    strcpy(j->url, req->url);
+    snprintf(j->origin, sizeof(j->origin), "%s", req->origin);
+    if (post && req->body_len) {
+        memcpy(j->body, req->body, req->body_len);
+        j->body_len = req->body_len;
+    }
+    /* the script's Content-Type; the other headers it set are not sent */
+    snprintf(j->ctype, sizeof(j->ctype), "text/plain;charset=UTF-8");
+    for (h = req->headers; h && *h; ) {
+        const char *e = strstr(h, "\r\n");
+        size_t n = e ? (size_t)(e - h) : strlen(h);
+        if (n > 13 && strncasecmp(h, "content-type:", 13) == 0) {
+            const char *v = h + 13;
+            while (*v == ' ') v++;
+            n -= (size_t)(v - h);
+            if (n < sizeof(j->ctype)) { memcpy(j->ctype, v, n); j->ctype[n] = '\0'; }
+        }
+        h = e ? e + 2 : h + n;
+    }
+    pool = [[NSAutoreleasePool alloc] init];
+    [s->b performSelectorOnMainThread:@selector(jsStartNet:)
+                           withObject:[NSValue valueWithPointer:j] waitUntilDone:NO];
+    [pool release];
+}
+
+static void js_net_cancel(void *ctx, int id) {
+    PfScript *s = (PfScript *)ctx;
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    [s->b performSelectorOnMainThread:@selector(jsCancelNet:)
+                           withObject:[NSArray arrayWithObjects:[NSNumber numberWithInt:s->serial],
+                                          [NSNumber numberWithInt:id], nil]
+                        waitUntilDone:NO];
+    [pool release];
+}
+
+static void js_navigate(void *ctx, const char *url, int replace) {
+    PfScript *s = (PfScript *)ctx;
+    free(s->navURL);
+    s->navURL = strdup(url);
+    s->navReplace = replace;
+}
+
+static void js_history_go(void *ctx, int delta) {
+    ((PfScript *)ctx)->histDelta = delta;
+}
+
+static void js_submit(void *ctx, PfNode *form, PfNode *submitter) {
+    (void)form; (void)submitter;
+    ((PfScript *)ctx)->submits++;
+}
+
+static void js_changed(void *ctx) {
+    ((PfScript *)ctx)->dirty = 1;
+}
+
+/* alert/confirm/prompt: shown by the main thread. A page gets a few; after
+ * that they are answered without asking (like "prevent more dialogs"). */
+#define JS_MAX_DIALOGS 5
+static NSMutableDictionary *js_dialog(PfScript *s, NSString *kind, const char *msg, const char *def) {
+    NSMutableDictionary *d;
+    if (s->cancel || ++s->dialogs > JS_MAX_DIALOGS) return nil;
+    d = [NSMutableDictionary dictionaryWithObjectsAndKeys:kind, @"kind", js_str(msg), @"msg",
+                                                         js_str(def), @"def", nil];
+    [s->b performSelectorOnMainThread:@selector(jsDialog:) withObject:d waitUntilDone:YES];
+    return d;
+}
+
+static void js_alert(void *ctx, const char *msg) {
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    js_dialog((PfScript *)ctx, @"alert", msg, NULL);
+    [pool release];
+}
+
+static int js_confirm(void *ctx, const char *msg) {
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    NSMutableDictionary *d = js_dialog((PfScript *)ctx, @"confirm", msg, NULL);
+    int ok = d && [[d objectForKey:@"result"] boolValue];
+    [pool release];
+    return ok;
+}
+
+static const char *js_prompt(void *ctx, const char *msg, const char *def) {
+    PfScript *s = (PfScript *)ctx;
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    NSMutableDictionary *d = js_dialog(s, @"prompt", msg, def);
+    NSString *r = [d objectForKey:@"result"];
+    free(s->prompt);
+    s->prompt = (r && [r UTF8String]) ? strdup([r UTF8String]) : NULL;
+    [pool release];
+    return s->prompt;
+}
+
+static pthread_mutex_t js_new_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Start the scripts of the page just drawn, if it has any. */
+- (void)jsStart:(HttpResponse *)resp {
+    PfScript *s;
+    NSRect fr = [contentView frame];
+    if (!g_runJS || viewSource || lastScripts == 0 || !resp->body) return;
+    s = (PfScript *)calloc(1, sizeof(PfScript));
+    if (!s || !(s->html = (char *)malloc(resp->body_len + 1))) { free(s); return; }
+    memcpy(s->html, resp->body, resp->body_len);
+    s->html[resp->body_len] = '\0';
+    s->html_len = resp->body_len;
+    s->b = self;
+    s->serial = ++jsSerial;
+    snprintf(s->base, sizeof(s->base), "%s", resp->final_url);
+    js_charset(resp->content_type, s->charset, sizeof(s->charset));
+    s->vw = (int)fr.size.width;
+    s->vh = (int)[[scrollView contentView] bounds].size.height;
+    js = s;
+    [NSThread detachNewThreadSelector:@selector(jsThread:) toTarget:self
+                           withObject:[NSValue valueWithPointer:s]];
+}
+
+/* Loader thread: parse, attach the bindings, run the scripts. Nothing else
+ * touches the page meanwhile; the main thread only sets s->cancel. */
+- (void)jsThread:(NSValue *)v {
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    PfScript *s = (PfScript *)[v pointerValue];
+    PfJsdomConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.max_ms = 3000;      /* one script, timer or event: then it is stopped */
+    cfg.user_agent = "PocketFox/3.0 (Macintosh; PPC Mac OS X)";
+    cfg.viewport_w = s->vw;
+    cfg.viewport_h = s->vh;
+    cfg.host.ctx = s;
+    cfg.host.console = js_console;
+    cfg.host.fetch_script = js_fetch_script;
+    cfg.host.release = js_release;
+    cfg.host.net_request = js_net_request;
+    cfg.host.net_cancel = js_net_cancel;
+    cfg.host.navigate = js_navigate;
+    cfg.host.history_go = js_history_go;
+    cfg.host.submit = js_submit;
+    cfg.host.alert = js_alert;
+    cfg.host.confirm = js_confirm;
+    cfg.host.prompt = js_prompt;
+    cfg.host.changed = js_changed;
+    /* document.cookie and localStorage persistence: not yet (the cookie
+     * store cannot tell HttpOnly cookies apart, so scripts get none). */
+    if (!s->cancel)
+        s->doc = pf_dom_parse_ex(s->html, s->html_len, s->charset[0] ? s->charset : NULL,
+                                 PF_DOM_PARSE_SCRIPTING);
+    free(s->html);
+    s->html = NULL;
+    if (s->doc && !s->cancel) {
+        pthread_mutex_lock(&js_new_lock);   /* first page compiles a shared cache */
+        s->page = pf_jsdom_new(s->doc, s->base, &cfg);
+        pthread_mutex_unlock(&js_new_lock);
+    }
+    if (s->page && !s->cancel) s->ran = pf_jsdom_run_scripts(s->page);
+    [self performSelectorOnMainThread:@selector(jsScriptsDone:) withObject:v waitUntilDone:NO];
+    [pool release];
+}
+
+/* Main thread: the page is ours now. */
+- (void)jsScriptsDone:(NSValue *)v {
+    PfScript *s = (PfScript *)[v pointerValue];
+    unsigned i;
+    if (s != js) {          /* the window moved on while the scripts ran */
+        [self jsFree:s];
+        return;
+    }
+    s->onMain = 1;
+    if (!s->page) {
+        [self jsTeardown];
+        [self setStatus:@"Could not run this page's scripts (out of memory)"];
+        return;
+    }
+    s->inCall++;
+    for (i = 0; i < [s->early count]; i++)
+        [self jsDeliver:(PfNetJob *)[[s->early objectAtIndex:i] pointerValue]];
+    [s->early release];
+    s->early = nil;
+    s->inCall--;
+    {
+        NSString *st = [statusBar stringValue];
+        NSRange r = [st rangeOfString:@" | running scripts..."];
+        if (r.location != NSNotFound) st = [st substringToIndex:r.location];
+        st = [st stringByAppendingFormat:@" | %d script%s", s->ran, s->ran == 1 ? "" : "s"];
+        if (s->errors) st = [st stringByAppendingFormat:@" (%lu error%s)", s->errors,
+                                                        s->errors == 1 ? "" : "s"];
+        [self setStatus:st];
+    }
+    /* A page detected as needing JavaScript is drawn again even if nothing
+     * changed, to replace its "Running..." note. */
+    if (lastDetStyle == PF_STYLE_SCRIPT) s->dirty = 1;
+    [self jsAfterCall];
+}
+
+/* After every pf_jsdom_* call on the main thread: act on what the scripts
+ * asked for, schedule a redraw, re-arm the timer. Returns YES if the
+ * scripts started a navigation. */
+- (BOOL)jsAfterCall {
+    PfScript *s = js;
+    NSString *nav = nil;
+    int replace, delta;
+    if (!s || !s->onMain || s->inCall) return NO;
+    /* Take every request first: navigating can show a cached page at once,
+     * which tears this page down (s is freed). */
+    if (s->navURL) nav = js_str(s->navURL);
+    replace = s->navReplace;
+    delta = s->histDelta;
+    free(s->navURL);
+    s->navURL = NULL;
+    s->histDelta = 0;
+    if (s->submits) {
+        s->submits = 0;
+        [self setStatus:@"The page tried to send a form by script; PocketFox cannot do that yet"];
+    }
+    if ([nav hasPrefix:@"http://"] || [nav hasPrefix:@"https://"]) {
+        viewSource = 0;
+        [self navigateTo:nav pushHistory:!replace];
+        return YES;
+    }
+    if (delta) {
+        if (delta < 0) [self backAction:nil];
+        else [self forwardAction:nil];
+        return YES;
+    }
+    if (s->dirty) {
+        s->dirty = 0;
+        if (!renderPending) {
+            /* at most one redraw a second: a G5 lays out a big page in about that */
+            double wait = lastJsRender + 1.0 - now_s();
+            renderPending = YES;
+            [self performSelector:@selector(jsRenderNow) withObject:nil
+                       afterDelay:wait > 0 ? wait : 0];
+        }
+    }
+    [self jsArmTimer];
+    return NO;
+}
+
+- (void)jsArmTimer {
+    double d;
+    [jsTimer invalidate];
+    [jsTimer release];
+    jsTimer = nil;
+    if (!js || !js->onMain || !js->page) return;
+    d = pf_jsdom_next_delay(js->page);
+    if (d < 0) return;
+    if (d < 15) d = 15;   /* setTimeout(f, 0) loops must not take the whole Mac */
+    jsTimer = [[NSTimer scheduledTimerWithTimeInterval:d / 1000.0 target:self
+                                              selector:@selector(jsTimerFired:)
+                                              userInfo:nil repeats:NO] retain];
+}
+
+- (void)jsTimerFired:(NSTimer *)t {
+    PfScript *s = js;
+    if (t == jsTimer) {
+        [jsTimer autorelease];
+        jsTimer = nil;
+    }
+    if (!s || !s->onMain || s->inCall) return;
+    s->inCall++;
+    pf_jsdom_pump(s->page);
+    s->inCall--;
+    if (s->dead) { [self jsFree:s]; return; }
+    [self jsAfterCall];
+}
+
+/* Draw the scripted document. Every <a href> is drawn as a
+ * pocketfox-js:N link (its real href kept in s->hrefs), so a click reaches
+ * the element and its handlers; the real hrefs go back at once, so scripts
+ * never see this. */
+- (void)jsRenderNow {
+    PfScript *s = js;
+    PfNode *n, *root;
+    size_t cap = 0, len = 0, k;
+    char *html = NULL;
+    NSPoint keep;
+    renderPending = NO;
+    if (!s || !s->onMain || s->inCall || !(root = pf_dom_root(s->doc))) return;
+
+    for (k = 0; k < s->nlinks; k++) free(s->hrefs[k]);
+    s->nlinks = 0;
+    for (n = root; n; ) {
+        PfNode *next;
+        size_t hl;
+        const char *href;
+        if (pf_node_type(n) == PF_NODE_ELEMENT && (pf_node_is(n, "a") || pf_node_is(n, "area")) &&
+            (href = pf_attr_get(n, "href", &hl)) != NULL) {
+            char id[40];
+            char *copy = (char *)malloc(hl + 1);
+            if (s->nlinks == cap) {
+                size_t nc = cap ? cap * 2 : 64;
+                PfNode **nl = (PfNode **)realloc(s->links, nc * sizeof(PfNode *));
+                char **nh = nl ? (char **)realloc(s->hrefs, nc * sizeof(char *)) : NULL;
+                if (nl) s->links = nl;
+                if (nh) { s->hrefs = nh; cap = nc; }
+            }
+            if (!copy || s->nlinks == cap) { free(copy); break; }
+            memcpy(copy, href, hl);
+            copy[hl] = '\0';
+            snprintf(id, sizeof(id), "%s%lu", PF_HREF_JS, (unsigned long)s->nlinks);
+            if (pf_attr_set(n, "href", id, strlen(id)) != PF_DOM_OK) { free(copy); break; }
+            s->links[s->nlinks] = n;
+            s->hrefs[s->nlinks++] = copy;
+        }
+        if ((next = pf_node_first_child(n)) != NULL) { n = next; continue; }
+        while (n && n != root && !pf_node_next_sibling(n)) n = pf_node_parent(n);
+        n = (n && n != root) ? pf_node_next_sibling(n) : NULL;
+    }
+    html = pf_node_outer_html(root, &len);
+    for (k = 0; k < s->nlinks; k++)
+        pf_attr_set(s->links[k], "href", s->hrefs[k], strlen(s->hrefs[k]));
+    if (!html) return;
+
+    keep = [[scrollView contentView] bounds].origin;
+    jsRender = YES;
+    [self showRenderedHTML:html length:len baseURL:pageURL];
+    jsRender = NO;
+    pf_extract_title(html, len, pageTitle, sizeof(pageTitle));
+    if (pageTitle[0])
+        [window setTitle:[NSString stringWithFormat:@"%@ - PocketFox", js_str(pageTitle)]];
+    pf_free(html);
+    [[scrollView contentView] scrollToPoint:keep];
+    [scrollView reflectScrolledClipView:[scrollView contentView]];
+    /* the links just recorded are all in the document: safe to reclaim */
+    pf_jsdom_reclaim(s->page);
+    lastJsRender = now_s();
+}
+
+/* The user clicked link N of the scripted page. */
+- (void)jsClickLink:(unsigned long)n {
+    PfScript *s = js;
+    char *href, abs[2048];
+    int go;
+    if (!s || !s->onMain || s->inCall || n >= s->nlinks) return;
+    href = strdup(s->hrefs[n]);
+    if (!href) return;
+    s->inCall++;
+    go = pf_jsdom_click(s->page, s->links[n]);
+    s->inCall--;
+    if (s->dead) { [self jsFree:s]; free(href); return; }
+    if (![self jsAfterCall] && go && pf_resolve_url(pageURL, href, abs, sizeof(abs)) == PF_URL_OK)
+        [self followURL:js_str(abs)];
+    free(href);
+}
+
+- (void)jsDialog:(NSMutableDictionary *)d {
+    NSString *kind = [d objectForKey:@"kind"], *msg = [d objectForKey:@"msg"];
+    if ([kind isEqualToString:@"alert"]) {
+        NSRunAlertPanel(@"The page says:", @"%@", @"OK", nil, nil, msg);
+    } else if ([kind isEqualToString:@"confirm"]) {
+        int r = NSRunAlertPanel(@"The page asks:", @"%@", @"OK", @"Cancel", nil, msg);
+        [d setObject:[NSNumber numberWithBool:r == NSAlertDefaultReturn] forKey:@"result"];
+    } else {
+        NSString *r = [self promptWithTitle:msg];
+        if (r) [d setObject:r forKey:@"result"];
+    }
+}
+
+/* -- XMLHttpRequest / fetch(): one thread per request, results back here */
+
+- (void)jsStartNet:(NSValue *)v {
+    PfNetJob *j = (PfNetJob *)[v pointerValue];
+    if (!js || j->serial != js->serial) {   /* page gone before it started */
+        free(j->body);
+        free(j);
+        return;
+    }
+    if (!netJobs) netJobs = [[NSMutableArray alloc] init];
+    [netJobs addObject:v];
+    [NSThread detachNewThreadSelector:@selector(jsNetThread:) toTarget:self withObject:v];
+}
+
+- (void)jsNetThread:(NSValue *)v {
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    PfNetJob *j = (PfNetJob *)[v pointerValue];
+    if (!j->cancel) {
+        if (j->post)
+            j->resp = http_post(j->url, 5, &j->cancel, 0, j->ctype, j->body ? j->body : "",
+                                j->body_len);
+        else
+            j->resp = http_fetch_opts(j->url, 5, &j->cancel, 0);
+    }
+    [self performSelectorOnMainThread:@selector(jsNetDone:) withObject:v waitUntilDone:NO];
+    [pool release];
+}
+
+- (void)jsNetDone:(NSValue *)v {
+    PfNetJob *j = (PfNetJob *)[v pointerValue];
+    PfScript *s = js;
+    [netJobs removeObject:v];
+    if (j->cancel || !s || j->serial != s->serial) {
+        http_response_free(j->resp);
+        free(j->body);
+        free(j);
+        return;
+    }
+    if (!s->onMain) {   /* the first scripts are still running: keep it */
+        if (!s->early) s->early = [[NSMutableArray alloc] init];
+        [s->early addObject:v];
+        return;
+    }
+    [self jsDeliver:j];   /* allowed even inside a call (e.g. under an alert) */
+    if (s->inCall) return;   /* that call's jsAfterCall arms the timer */
+    s->inCall++;
+    pf_jsdom_pump(s->page);
+    s->inCall--;
+    if (s->dead) { [self jsFree:s]; return; }
+    [self jsAfterCall];
+}
+
+/* Hand one finished request to the page (main thread, page on main) and
+ * free the job. */
+- (void)jsDeliver:(PfNetJob *)j {
+    HttpResponse *r = j->resp;
+    const char *err = NULL, *hdr = NULL;
+    char fo[300];
+    if (!r) err = "out of memory";
+    else if (r->status_code < 0) err = r->error[0] ? r->error : "network error";
+    else if (r->truncated) err = "response too large";
+    else if (j->same_origin &&
+             (js_origin(r->final_url, fo, sizeof(fo)) != 0 || strcasecmp(fo, j->origin) != 0))
+        err = "redirected to another site";   /* no CORS here: refuse to read it */
+    if (!err && r->headers) {
+        hdr = strstr(r->headers, "\r\n");    /* skip the status line */
+        hdr = hdr ? hdr + 2 : r->headers;
+    }
+    pf_jsdom_net_done(js->page, j->id, r ? r->status_code : 0, hdr,
+                      err ? NULL : r->body, err ? 0 : r->body_len, err);
+    http_response_free(r);
+    free(j->body);
+    free(j);
+}
+
+- (void)jsCancelNet:(NSArray *)a {
+    int serial = [[a objectAtIndex:0] intValue], jid = [[a objectAtIndex:1] intValue];
+    unsigned i;
+    for (i = 0; i < [netJobs count]; i++) {
+        PfNetJob *j = (PfNetJob *)[[netJobs objectAtIndex:i] pointerValue];
+        if (j->serial == serial && j->id == jid) j->cancel = 1;
+    }
+}
+
+/* Stop the shown page's scripts: timer, requests, redraws. A page still
+ * running its first scripts on the loader thread is freed when they end
+ * (jsScriptsDone sees it is no longer js). */
+- (void)jsTeardown {
+    PfScript *s = js;
+    unsigned i;
+    [jsTimer invalidate];
+    [jsTimer release];
+    jsTimer = nil;
+    if (renderPending) {
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(jsRenderNow)
+                                                   object:nil];
+        renderPending = NO;
+    }
+    for (i = 0; i < [netJobs count]; i++)
+        ((PfNetJob *)[[netJobs objectAtIndex:i] pointerValue])->cancel = 1;
+    js = NULL;
+    if (!s) return;
+    s->cancel = 1;
+    if (s->onMain) {
+        if (s->inCall) s->dead = 1;   /* freed when that call returns */
+        else [self jsFree:s];
+    }
+}
+
+- (void)jsFree:(PfScript *)s {
+    size_t k;
+    unsigned i;
+    if (s->page) pf_jsdom_free(s->page);   /* its net_cancel calls only queue */
+    if (s->doc) pf_dom_free(s->doc);
+    for (k = 0; k < s->nlinks; k++) free(s->hrefs[k]);
+    free(s->hrefs);
+    free(s->links);
+    for (i = 0; i < [s->early count]; i++) {
+        PfNetJob *j = (PfNetJob *)[[s->early objectAtIndex:i] pointerValue];
+        http_response_free(j->resp);
+        free(j->body);
+        free(j);
+    }
+    [s->early release];
+    free(s->html);
+    free(s->navURL);
+    free(s->prompt);
+    free(s);
+}
+
 @end
 
 /* ============================================
@@ -2068,6 +2810,7 @@ static NSImage *job_image(PfImageJob *job, float w, float h) {
 - (void)newWindowAction:(id)sender;
 - (void)readerModeAction:(id)sender;
 - (void)layoutAction:(id)sender;
+- (void)javaScriptAction:(id)sender;
 - (void)pageStyleAction:(id)sender;
 - (void)liteModeAction:(id)sender;
 - (void)zoomAction:(id)sender;
@@ -2104,6 +2847,14 @@ static NSImage *job_image(PfImageJob *job, float w, float h) {
     if ([sender respondsToSelector:@selector(setState:)])
         [sender setState:g_layout ? NSOnState : NSOffState];
     [[NSUserDefaults standardUserDefaults] setBool:g_layout forKey:@"ClassicLayout"];
+    [PfBrowser rerenderAll];
+}
+
+- (void)javaScriptAction:(id)sender {
+    g_runJS = !g_runJS;
+    if ([sender respondsToSelector:@selector(setState:)])
+        [sender setState:g_runJS ? NSOnState : NSOffState];
+    [[NSUserDefaults standardUserDefaults] setBool:g_runJS forKey:@"RunJavaScript"];
     [PfBrowser rerenderAll];
 }
 
@@ -2236,6 +2987,7 @@ int main(int argc, char *argv[]) {
         NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
         if ([d objectForKey:@"Skin"]) g_skin = [d integerForKey:@"Skin"] == 0 ? 0 : 1;
         if ([d objectForKey:@"ClassicLayout"]) g_layout = [d boolForKey:@"ClassicLayout"] ? 1 : 0;
+        if ([d objectForKey:@"RunJavaScript"]) g_runJS = [d boolForKey:@"RunJavaScript"] ? 1 : 0;
         if ([d objectForKey:@"PageStyle"]) {
             int ps = (int)[d integerForKey:@"PageStyle"];
             g_pageStyle = ps >= 0 && ps <= 2 ? ps : 0;
@@ -2334,6 +3086,15 @@ int main(int argc, char *argv[]) {
         [layoutItem setState:g_layout ? NSOnState : NSOffState];
         [viewMenu addItem:layoutItem];
         [layoutItem release];
+    }
+    {
+        NSMenuItem *jsItem = [[NSMenuItem alloc] initWithTitle:@"Run JavaScript"
+                                                        action:@selector(javaScriptAction:)
+                                                 keyEquivalent:@""];
+        [jsItem setTarget:app];
+        [jsItem setState:g_runJS ? NSOnState : NSOffState];
+        [viewMenu addItem:jsItem];
+        [jsItem release];
     }
     {
         NSString *names[3] = { @"Automatic (detect each page)", @"Always Classic", @"Always Modern" };

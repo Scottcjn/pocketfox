@@ -12,7 +12,7 @@
 #   ./build_browser.sh                # Build (auto-detect mbedTLS location)
 #   ./build_browser.sh /path/to/mbedtls  # Build with explicit mbedTLS path
 #
-# This produces: PocketFox (Mach-O PPC binary, ~200-300KB)
+# This produces: PocketFox (Mach-O PPC binary, about 2 MB with JavaScript)
 # ==============================================================================
 
 set -e
@@ -134,6 +134,37 @@ $CC_C $C_CFLAGS -std=c99 -c pocketfox_cache.c -o pocketfox_cache.o
 echo "Compiling pocketfox_render.c..."
 $CC_C $C_CFLAGS -std=c99 -c pocketfox_render.c -o pocketfox_render.o
 
+# --- JavaScript: QuickJS engine, document tree (lexbor), bindings ---
+# quickjs.c is 61,000 lines and lexbor several hundred files: minutes on a
+# G4, so objects are kept and rebuilt only when stale or when the C
+# compiler or its flags changed.
+QJS=third_party/quickjs
+JS_FLAGS="-O2 $C_ARCH $SDK_FLAGS"
+STAMP=pocketfox-build/js-compiler.txt
+mkdir -p pocketfox-build
+if [ "$(cat $STAMP 2>/dev/null)" != "$CC_C $JS_FLAGS" ]; then
+    echo "C compiler or flags changed: rebuilding the engine and document tree"
+    rm -f qjs_*.o
+    ./build_dom.sh clean
+    echo "$CC_C $JS_FLAGS" > $STAMP
+fi
+QJS_CFLAGS="$JS_FLAGS -std=gnu99 -fwrapv -DCONFIG_NO_ATOMICS -D_GNU_SOURCE -DCONFIG_VERSION=\"$(cat $QJS/VERSION)\""
+JS_OBJS=""
+for f in quickjs cutils dtoa libregexp libunicode; do
+    if [ ! -f qjs_$f.o ] || [ $QJS/$f.c -nt qjs_$f.o ]; then
+        echo "Compiling $QJS/$f.c..."
+        $CC_C $QJS_CFLAGS -c $QJS/$f.c -o qjs_$f.o
+    fi
+    JS_OBJS="$JS_OBJS qjs_$f.o"
+done
+echo "Compiling pocketfox_js.c, pocketfox_jsdom.c..."
+$CC_C $JS_FLAGS -std=c89 -isystem $QJS -c pocketfox_js.c -o pocketfox_js.o
+$CC_C $JS_FLAGS -std=c89 -I. -isystem $QJS -c pocketfox_jsdom.c -o pocketfox_jsdom.o
+JS_OBJS="$JS_OBJS pocketfox_js.o pocketfox_jsdom.o"
+echo "Building the document tree (lexbor)..."
+CC="$CC_C" ARCH_FLAGS="$C_ARCH" DOM_OPT="-O2 $SDK_FLAGS" ./build_dom.sh
+JS_OBJS="$JS_OBJS pocketfox-build/dom/libpocketfox_dom.a"
+
 echo "Compiling pocketfox_skin.m..."
 $CC $CFLAGS -c pocketfox_skin.m -o pocketfox_skin.o
 
@@ -152,7 +183,7 @@ $CC $CFLAGS -c pocketfox_tiger_gui.m -o pocketfox_tiger_gui.o
 echo "Linking PocketFox..."
 $CC $ARCH_FLAGS $SDK_FLAGS -o PocketFox \
     pocketfox_tiger_gui.o pocketfox_skin.o pocketfox_downloads.o pocketfox_layout.o pocketfox_detect.o pocketfox_http.o pocketfox_cookies.o pocketfox_history.o pocketfox_cache.o pocketfox_render.o pocketfox_ssl_tiger.o \
-    $C_RUNTIME $LDFLAGS
+    $JS_OBJS $C_RUNTIME $LDFLAGS
 
 echo ""
 SIZE=$(wc -c < PocketFox | tr -d ' ')

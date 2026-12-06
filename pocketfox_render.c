@@ -599,6 +599,7 @@ typedef struct {
     Links   *links;     /* NULL: plain mode, URLs shown inline */
     Spans   *spans;     /* NULL in plain mode */
     int      reader;    /* reader mode in effect */
+    int      scripted;  /* PF_OPT_SCRIPTED: skip <noscript> */
     Elem     st[MAX_DEPTH];
     int      depth;
     int      skip, read, pre, lists;   /* counts of open elements with E_* */
@@ -2227,7 +2228,7 @@ static void open_tag(R *r, const char *name, const char *a, const char *ae, int 
     if (strcmp(name, "hr") == 0 || in_list(name, VOID_EL) || (selfclose && tk == 0)) return;
 
     if (in_list(name, SKIP_EL) || (r->reader && in_list(name, READER_SKIP_EL)) ||
-        attr_hidden(a, ae))
+        (r->scripted && !strcmp(name, "noscript")) || attr_hidden(a, ae))
         f |= E_SKIP;
     if (!strcmp(name, "main") || !strcmp(name, "article") ||
         (get_attr(a, ae, "role", v, sizeof(v)) && !strcasecmp(v, "main")))
@@ -2338,6 +2339,7 @@ static char *render(const char *html, size_t html_len, Links *links, Spans *span
     r->html_len = html_len;
     r->spans = spans;
     r->reader = (opts & PF_OPT_READER) && has_reader_root(html, html_len);
+    r->scripted = (opts & PF_OPT_SCRIPTED) != 0;
     if (reader_used) *reader_used = r->reader;
     r->layout = lay != NULL;
     r->lay = lay;

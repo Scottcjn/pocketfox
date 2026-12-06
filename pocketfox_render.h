@@ -216,6 +216,8 @@ typedef struct {
                                PfImage src/alt, PfBody.background and form
                                strings are then UTF-8 too. Ignored together
                                with PF_OPT_READER (reader wins). */
+#define PF_OPT_SCRIPTED 4u  /* the page's JavaScript ran: <noscript> content
+                               is hidden, as a scripting browser hides it */
 
 /* Render HTML to readable text and record where links and styled runs are.
  *   - an element stack: <script>, <style>, <head>, <svg>, <select>, <button>,
