@@ -34,3 +34,23 @@ Not patched (left as upstream on purpose)
   ignores unknown pragmas, at most with a warning.
 - The anonymous struct/union in JSVarRef: a GNU extension gcc 4.0 accepts
   in -std=gnu99 mode.
+
+Patch 2 - quickjs.c js_create_function: stop on a failed bytecode buffer
+-------------------------------------------------------------------------
+Why: when the memory limit refuses an allocation while a function is being
+compiled, the bytecode DynBuf is left truncated (dbuf_error set) but
+js_create_function went on to resolve_variables(), which walks the truncated
+bytecode and crashed (segfault in find_private_class_field_all, found by the
+PocketFox jsdom tests compiling scripts on a nearly full 5-12 MB heap).
+Change: check dbuf_error(&fd->byte_code) before the first bytecode walk
+(the DUMP_BYTECODE pass-1 dump and resolve_variables); throw out of memory.
+
+--- a/quickjs.c
++++ b/quickjs.c
+@@ js_create_function
++    if (dbuf_error(&fd->byte_code)) {
++        JS_ThrowOutOfMemory(ctx);
++        goto fail;
++    }
+     if (resolve_variables(ctx, fd))
+         goto fail;

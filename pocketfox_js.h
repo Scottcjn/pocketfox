@@ -57,7 +57,9 @@ typedef void (*PfJsConsoleFn)(void *ctx, int level, const char *msg,
 /*
  * Create an engine instance.
  *   mem_limit_bytes : cap on the JS heap (0 = unlimited). A script that
- *                     needs more fails with PF_JS_NOMEM. If the heap is
+ *                     needs more fails with PF_JS_NOMEM. A script is also
+ *                     refused that way, before it is compiled, when less
+ *                     than 256 KB + 8 x its length of the heap is free. If the heap is
  *                     still full afterwards (the page keeps its data in
  *                     globals) later runs fail the same way: treat the
  *                     page's scripts as dead and free the PfJs. A single
@@ -77,6 +79,7 @@ void  pf_js_set_stack_limit(PfJs *js, size_t bytes);
  * copied). 'filename' is used in error messages (NULL = "<script>").
  * Promise jobs (microtasks) queued by the script are drained before
  * returning.
+ * A script longer than 256 MB is refused (PF_JS_ERROR).
  *
  * Returns PF_JS_OK, or a negative PF_JS_* code with a NUL-terminated,
  * possibly truncated message in 'err' (if err != NULL && errsz > 0). The
@@ -114,6 +117,58 @@ int    pf_js_timer_count(PfJs *js);
 
 /* Engine name and version, e.g. "QuickJS 2026-06-04". */
 const char *pf_js_engine_version(void);
+
+/*
+ * ---- Extension hooks for the DOM binding layer (pocketfox_jsdom.c) ----
+ *
+ * The binding layer is the one other file that talks to the engine
+ * directly. These hooks let it share this wrapper's limits (time budget,
+ * stack top, re-entrancy guard) and its error reporting instead of
+ * duplicating them. The rest of the browser does not need them.
+ *
+ *   pf_js_engine_ctx()   the engine context (a QuickJS JSContext *). Native
+ *                        functions get the PfJs back with
+ *                        JS_GetContextOpaque(ctx).
+ *   pf_js_set_host()     one opaque pointer for the binding layer
+ *   pf_js_host()         (the page object); never touched by the wrapper.
+ *   pf_js_begin()        start one bounded host -> script entry (an event
+ *                        dispatch, a network completion). Returns PF_JS_OK,
+ *                        or PF_JS_BUSY if script is already running (then
+ *                        do not call pf_js_end()).
+ *   pf_js_end()          finish it: drains promise jobs. Returns PF_JS_OK or
+ *                        PF_JS_TIMEOUT.
+ *   pf_js_take_error()   consume the pending engine exception; same text
+ *                        and return codes as the 'err' of pf_js_eval().
+ *   pf_js_report_error() consume it and send it to the console callback as
+ *                        "Uncaught ...". Returns the PF_JS_* code.
+ *   pf_js_interrupted()  1 if the current run has hit its time limit (the
+ *                        pending exception must then be passed on, not
+ *                        swallowed).
+ *   pf_js_extend_deadline() give the current run 'ms' more time; used after
+ *                        a host callback that blocked on the user (alert).
+ *   pf_js_console()      send one message to the console callback.
+ *   pf_js_compile_begin() / pf_js_compile_end()
+ *                        bracket a compile of 'len' bytes of source that the
+ *                        binding layer starts itself (JS_Eval with
+ *                        JS_EVAL_FLAG_COMPILE_ONLY). begin returns 0, with an
+ *                        out-of-memory exception pending, if the heap has no
+ *                        room for it (do not call end then); otherwise 1,
+ *                        and the memory cap is lifted until end. The engine's
+ *                        compiler can crash if an allocation fails half way,
+ *                        so no compile may run without this.
+ */
+void *pf_js_engine_ctx(PfJs *js);
+void  pf_js_set_host(PfJs *js, void *host);
+void *pf_js_host(PfJs *js);
+int   pf_js_begin(PfJs *js);
+int   pf_js_end(PfJs *js);
+int   pf_js_take_error(PfJs *js, char *err, size_t errsz);
+int   pf_js_report_error(PfJs *js);
+int   pf_js_interrupted(PfJs *js);
+void  pf_js_extend_deadline(PfJs *js, double ms);
+void  pf_js_console(PfJs *js, int level, const char *msg, size_t len);
+int   pf_js_compile_begin(PfJs *js, size_t len);
+void  pf_js_compile_end(PfJs *js);
 
 #ifdef __cplusplus
 }

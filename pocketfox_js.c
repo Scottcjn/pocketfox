@@ -49,6 +49,9 @@
 #define PF_TIMER_CLAMP_NEST  5
 #define PF_TIMER_MAX_MS      2147483647.0
 
+/* Largest script text pf_js_eval() accepts. */
+#define PF_JS_MAX_SRC        ((size_t)256 * 1024 * 1024)
+
 typedef struct PfTimer {
     struct PfTimer *next;
     int id;
@@ -81,6 +84,10 @@ struct PfJs {
     int in_pump;
     double pump_now;
     int cur_nest;
+    void *host;              /* binding layer's pointer (pf_js_set_host) */
+    size_t mem_limit;        /* 0 = none */
+    size_t mem_used;         /* copy of the engine's malloc_size */
+    int compiling;           /* inside pf_js_compile_begin/_end: no cap */
 };
 
 /* ------------------------------------------------------------------ */
@@ -178,18 +185,30 @@ static void *pf_alloc_fail(JSMallocState *s)
     return NULL;
 }
 
+/* 1 if the engine may grow to new_size bytes now */
+static int pf_within_limit(JSMallocState *s, size_t new_size)
+{
+    return new_size <= s->malloc_limit || ((PfJs *)s->opaque)->compiling;
+}
+
+static void pf_note_size(JSMallocState *s)
+{
+    ((PfJs *)s->opaque)->mem_used = s->malloc_size;
+}
+
 static void *pf_malloc(JSMallocState *s, size_t size)
 {
     void *base;
     if (size > (size_t)-1 - PF_HDR ||
         size + PF_HDR > (size_t)-1 - s->malloc_size ||
-        s->malloc_size + size + PF_HDR > s->malloc_limit)
+        !pf_within_limit(s, s->malloc_size + size + PF_HDR))
         return pf_alloc_fail(s);
     base = malloc(size + PF_HDR);
     if (base == NULL)
         return pf_alloc_fail(s);
     s->malloc_count++;
     s->malloc_size += size + PF_HDR;
+    pf_note_size(s);
     return pf_block_start(base, size);
 }
 
@@ -199,6 +218,7 @@ static void pf_free(JSMallocState *s, void *ptr)
         return;
     s->malloc_count--;
     s->malloc_size -= pf_block_size(ptr) + PF_HDR;
+    pf_note_size(s);
     free((char *)ptr - PF_HDR);
 }
 
@@ -217,13 +237,14 @@ static void *pf_realloc(JSMallocState *s, void *ptr, size_t size)
     if (size > old_size) {
         if (size > (size_t)-1 - PF_HDR ||
             size - old_size > (size_t)-1 - s->malloc_size ||
-            s->malloc_size + (size - old_size) > s->malloc_limit)
+            !pf_within_limit(s, s->malloc_size + (size - old_size)))
             return pf_alloc_fail(s);
     }
     base = realloc((char *)ptr - PF_HDR, size + PF_HDR);
     if (base == NULL)
         return pf_alloc_fail(s);
     s->malloc_size = s->malloc_size - old_size + size;
+    pf_note_size(s);
     return pf_block_start(base, size);
 }
 
@@ -386,6 +407,76 @@ static int pf_drain_jobs(PfJs *js)
         if (pf_interrupt_handler(js->rt, js))
             return PF_JS_TIMEOUT;
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* compiling under a memory limit                                      */
+/*
+ * The engine's compiler does not survive running out of memory half way:
+ * it does not check every buffer it grows, and then reads bytecode that was
+ * never written (seen as a crash in resolve_variables() when a script was
+ * compiled on a full heap). So a compile must never see a refused
+ * allocation:
+ *   - it is not started unless the heap has room for it (a compile needs
+ *     working memory in proportion to the source), and
+ *   - while it runs the cap is lifted; what it over-uses is bounded by the
+ *     source size and almost all of it is freed again when it ends.
+ * This covers every compile the host starts (scripts, string timers,
+ * scripts that scripts insert). eval() and new Function() called by page
+ * script are compiled inside the engine and are not covered.
+ */
+#define PF_COMPILE_BASE    (256 * 1024)
+#define PF_COMPILE_FACTOR  8
+
+int pf_js_compile_begin(PfJs *js, size_t len)
+{
+    size_t need;
+    int pass;
+
+    if (js == NULL)
+        return 0;
+    if (js->mem_limit > 0) {
+        if (len > ((size_t)-1 - PF_COMPILE_BASE) / PF_COMPILE_FACTOR) {
+            need = (size_t)-1;
+        } else {
+            need = PF_COMPILE_BASE + len * PF_COMPILE_FACTOR;
+        }
+        for (pass = 0; ; pass++) {
+            if (js->mem_used <= js->mem_limit &&
+                need <= js->mem_limit - js->mem_used)
+                break;
+            if (pass == 1) {
+                js->alloc_failed = 1;
+                JS_ThrowOutOfMemory(js->ctx);
+                return 0;
+            }
+            JS_RunGC(js->rt);
+        }
+    }
+    js->compiling++;
+    return 1;
+}
+
+void pf_js_compile_end(PfJs *js)
+{
+    if (js != NULL && js->compiling > 0)
+        js->compiling--;
+}
+
+/* JS_Eval() of a whole script, compiled under the rules above. */
+static JSValue pf_eval_script(PfJs *js, const char *src, size_t len,
+                              const char *filename)
+{
+    JSValue fn;
+
+    if (!pf_js_compile_begin(js, len))
+        return JS_EXCEPTION;
+    fn = JS_Eval(js->ctx, src, len, filename,
+                 JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    pf_js_compile_end(js);
+    if (JS_IsException(fn))
+        return fn;
+    return JS_EvalFunction(js->ctx, fn);
 }
 
 /* ------------------------------------------------------------------ */
@@ -638,8 +729,7 @@ int pf_js_run_due(PfJs *js, double now_ms)
         } else {
             code = JS_ToCStringLen(ctx, &code_len, t->func);
             if (code != NULL) {
-                ret = JS_Eval(ctx, code, code_len, "<timer>",
-                              JS_EVAL_TYPE_GLOBAL);
+                ret = pf_eval_script(js, code, code_len, "<timer>");
                 JS_FreeCString(ctx, code);
             } else {
                 ret = JS_EXCEPTION;
@@ -749,6 +839,7 @@ PfJs *pf_js_new(size_t mem_limit_bytes, unsigned max_ms_per_run)
     /* Set the cap last so the built-ins themselves always fit. */
     if (mem_limit_bytes > 0)
         JS_SetMemoryLimit(js->rt, mem_limit_bytes);
+    js->mem_limit = mem_limit_bytes;
     return js;
 }
 
@@ -797,6 +888,10 @@ int pf_js_eval(PfJs *js, const char *src, size_t len, const char *filename,
         pf_buf_adds(&b, "Error: re-entrant pf_js_eval");
         return PF_JS_BUSY;
     }
+    if (len > PF_JS_MAX_SRC) {           /* also keeps len + 1 from wrapping */
+        pf_buf_adds(&b, "Error: script too large");
+        return PF_JS_ERROR;
+    }
     /* The engine needs src[len] == '\0'. */
     copy = (char *)malloc(len + 1);
     if (copy == NULL) {
@@ -809,9 +904,8 @@ int pf_js_eval(PfJs *js, const char *src, size_t len, const char *filename,
 
     js->busy = 1;
     pf_enter(js);
-    val = JS_Eval(js->ctx, copy, len,
-                  (filename != NULL) ? filename : "<script>",
-                  JS_EVAL_TYPE_GLOBAL);
+    val = pf_eval_script(js, copy, len,
+                         (filename != NULL) ? filename : "<script>");
     free(copy);
     if (JS_IsException(val))
         code = pf_take_exception(js, err, errsz);
@@ -828,4 +922,77 @@ int pf_js_eval(PfJs *js, const char *src, size_t len, const char *filename,
     pf_leave(js);
     js->busy = 0;
     return code;
+}
+
+/* ------------------------------------------------------------------ */
+/* extension hooks for the DOM binding layer (see pocketfox_js.h)      */
+
+void *pf_js_engine_ctx(PfJs *js)
+{
+    return (js != NULL) ? (void *)js->ctx : NULL;
+}
+
+void pf_js_set_host(PfJs *js, void *host)
+{
+    if (js != NULL)
+        js->host = host;
+}
+
+void *pf_js_host(PfJs *js)
+{
+    return (js != NULL) ? js->host : NULL;
+}
+
+int pf_js_begin(PfJs *js)
+{
+    if (js == NULL || js->busy)
+        return PF_JS_BUSY;
+    js->busy = 1;
+    pf_enter(js);
+    return PF_JS_OK;
+}
+
+int pf_js_end(PfJs *js)
+{
+    int code = PF_JS_OK;
+    if (js == NULL)
+        return PF_JS_ERROR;
+    if (js->timed_out) {
+        code = PF_JS_TIMEOUT;        /* jobs stay queued for the next run */
+    } else if (pf_drain_jobs(js) == PF_JS_TIMEOUT) {
+        code = PF_JS_TIMEOUT;
+        pf_console_emits(js, PF_JS_CONSOLE_ERROR,
+                         "Uncaught Error: promise jobs interrupted, "
+                         "exceeded the time limit");
+    }
+    pf_leave(js);
+    js->busy = 0;
+    return code;
+}
+
+int pf_js_take_error(PfJs *js, char *err, size_t errsz)
+{
+    return pf_take_exception(js, err, errsz);
+}
+
+int pf_js_report_error(PfJs *js)
+{
+    return pf_report_uncaught(js);
+}
+
+int pf_js_interrupted(PfJs *js)
+{
+    return (js != NULL && js->timed_out) ? 1 : 0;
+}
+
+void pf_js_extend_deadline(PfJs *js, double ms)
+{
+    if (js != NULL && js->deadline > 0.0 && ms > 0.0)
+        js->deadline += ms;
+}
+
+void pf_js_console(PfJs *js, int level, const char *msg, size_t len)
+{
+    if (js != NULL && msg != NULL)
+        pf_console_emit(js, level, msg, len);
 }

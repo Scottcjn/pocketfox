@@ -35970,6 +35970,13 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         fd->cpool[cpool_idx] = func_obj;
     }
 
+    /* PocketFox patch 2: a refused allocation leaves byte_code truncated;
+       resolving variables (or the debug dump) over it reads past the end. */
+    if (dbuf_error(&fd->byte_code)) {
+        JS_ThrowOutOfMemory(ctx);
+        goto fail;
+    }
+
 #if defined(DUMP_BYTECODE) && (DUMP_BYTECODE & 4)
     if (!fd->strip_debug) {
         printf("pass 1\n");
