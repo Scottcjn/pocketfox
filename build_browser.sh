@@ -82,32 +82,63 @@ case "$MACHINE" in
         ;;
 esac
 
-CFLAGS="-O2 $ARCH_FLAGS -DHAVE_MBEDTLS -I$MBEDTLS_INC"
+# Build for Tiger (10.4) whenever its SDK is installed, so one binary runs
+# on 10.4 and 10.5. PF_TIGER_SDK=0 builds against the running system.
+SDK_FLAGS=""
+TIGER_SDK=/Developer/SDKs/MacOSX10.4u.sdk
+if [ "${PF_TIGER_SDK:-1}" != 0 ] && [ -d "$TIGER_SDK" ]; then
+    SDK_FLAGS="-isysroot $TIGER_SDK -mmacosx-version-min=10.4"
+    echo "SDK:       Mac OS X 10.4u (runs on Tiger and Leopard)"
+fi
+
+# C files: our ported GCC 10 when present (about 27% faster JavaScript on a
+# G5, modern C), else the same compiler as the Cocoa files. It has no
+# Objective-C, so .m files always use $CC. PF_CC_C=$CC forces one compiler.
+# -mcpu=7400 only: -mcpu=970 code from this GCC 10 port crashes (bus error).
+GCC10=/usr/local/gcc-10/bin/gcc
+if [ -z "$PF_CC_C" ] && [ -x "$GCC10" ] && [ -n "$ARCH_FLAGS" ]; then
+    PF_CC_C=$GCC10
+fi
+CC_C=${PF_CC_C:-$CC}
+if [ "$CC_C" = "$CC" ]; then
+    C_ARCH="$ARCH_FLAGS"
+    C_RUNTIME=""
+else
+    C_ARCH="-mcpu=7400"
+    # its helper routines, linked in (Tiger has no matching libgcc_s), plus
+    # libef_ppc.a: the out-of-line register save/restore routines (restGPRx
+    # and friends) that GCC's own driver adds but Apple's does not.
+    C_RUNTIME="$($CC_C $C_ARCH -print-libgcc-file-name) $($CC_C $C_ARCH -print-file-name=libef_ppc.a)"
+fi
+echo "C files:   $CC_C"
+
+CFLAGS="-O2 $ARCH_FLAGS $SDK_FLAGS -DHAVE_MBEDTLS -I$MBEDTLS_INC"
+C_CFLAGS="-O2 $C_ARCH $SDK_FLAGS -DHAVE_MBEDTLS -I$MBEDTLS_INC"
 LDFLAGS="-L$MBEDTLS_LIB -lmbedtls -lmbedx509 -ltfpsacrypto -lz -lpthread -framework Cocoa -framework ApplicationServices"
 
 echo "Compiling pocketfox_ssl_tiger.c..."
-$CC $CFLAGS -std=c99 -c pocketfox_ssl_tiger.c -o pocketfox_ssl_tiger.o
+$CC_C $C_CFLAGS -std=c99 -c pocketfox_ssl_tiger.c -o pocketfox_ssl_tiger.o
 
 echo "Compiling pocketfox_http.c..."
-$CC $CFLAGS -std=c99 -c pocketfox_http.c -o pocketfox_http.o
+$CC_C $C_CFLAGS -std=c99 -c pocketfox_http.c -o pocketfox_http.o
 
 echo "Compiling pocketfox_cookies.c..."
-$CC $CFLAGS -std=c99 -c pocketfox_cookies.c -o pocketfox_cookies.o
+$CC_C $C_CFLAGS -std=c99 -c pocketfox_cookies.c -o pocketfox_cookies.o
 
 echo "Compiling pocketfox_history.c..."
-$CC $CFLAGS -std=c99 -c pocketfox_history.c -o pocketfox_history.o
+$CC_C $C_CFLAGS -std=c99 -c pocketfox_history.c -o pocketfox_history.o
 
 echo "Compiling pocketfox_cache.c..."
-$CC $CFLAGS -std=c99 -c pocketfox_cache.c -o pocketfox_cache.o
+$CC_C $C_CFLAGS -std=c99 -c pocketfox_cache.c -o pocketfox_cache.o
 
 echo "Compiling pocketfox_render.c..."
-$CC $CFLAGS -std=c99 -c pocketfox_render.c -o pocketfox_render.o
+$CC_C $C_CFLAGS -std=c99 -c pocketfox_render.c -o pocketfox_render.o
 
 echo "Compiling pocketfox_skin.m..."
 $CC $CFLAGS -c pocketfox_skin.m -o pocketfox_skin.o
 
 echo "Compiling pocketfox_detect.c..."
-$CC $CFLAGS -c pocketfox_detect.c -o pocketfox_detect.o
+$CC_C $C_CFLAGS -c pocketfox_detect.c -o pocketfox_detect.o
 
 echo "Compiling pocketfox_layout.m..."
 $CC $CFLAGS -c pocketfox_layout.m -o pocketfox_layout.o
@@ -119,9 +150,9 @@ echo "Compiling pocketfox_tiger_gui.m..."
 $CC $CFLAGS -c pocketfox_tiger_gui.m -o pocketfox_tiger_gui.o
 
 echo "Linking PocketFox..."
-$CC $ARCH_FLAGS -o PocketFox \
+$CC $ARCH_FLAGS $SDK_FLAGS -o PocketFox \
     pocketfox_tiger_gui.o pocketfox_skin.o pocketfox_downloads.o pocketfox_layout.o pocketfox_detect.o pocketfox_http.o pocketfox_cookies.o pocketfox_history.o pocketfox_cache.o pocketfox_render.o pocketfox_ssl_tiger.o \
-    $LDFLAGS
+    $C_RUNTIME $LDFLAGS
 
 echo ""
 SIZE=$(wc -c < PocketFox | tr -d ' ')
