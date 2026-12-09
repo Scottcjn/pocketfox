@@ -65,6 +65,8 @@ typedef struct {
     size_t  noptions;
     int     required;
     int     image;         /* SUBMIT from <input type=image>: sends name.x/name.y */
+    int     key;           /* its data-pocketfox-key attribute (a decimal number), or -1;
+                              a browser running scripts sets it to find the element */
 } PfField;
 
 #define PF_FORM_GET   0
@@ -99,7 +101,10 @@ typedef struct {
                              text/value, else "Form" */
     PfField *fields;      /* document order; disabled controls left out */
     size_t   nfields;
+    int      key;         /* the <form>'s data-pocketfox-key, or -1 (see PfField.key) */
 } PfForm;
+
+#define PF_KEY_ATTR "data-pocketfox-key"
 
 #define PF_HREF_FORM   "pocketfox-form:"    /* + decimal index into PfPage.forms */
 #define PF_HREF_IMAGE  "pocketfox-image:"   /* + image URL as written in the page */

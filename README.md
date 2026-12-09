@@ -128,10 +128,14 @@ Find (Cmd-F) and text size:
   `alert`/`confirm`/`prompt` (5 per page), and clicks: a link's `onclick`
   can cancel it, and `javascript:` links run. The page is drawn again when
   scripts change it, at most once a second. Each script, timer or event
-  gets 3 seconds and the page 32 MB. Not yet: CSS layout from scripts
-  (`getComputedStyle`, element sizes), forms sent by script, cookies and
+  gets 3 seconds and the page 32 MB. Forms go through the page's own
+  `onsubmit` code, and `form.submit()` from a script sends the form.
+  `document.implementation.createHTMLDocument()` and `DOMParser` (HTML
+  only) parse markup without running it. Not yet: CSS layout from scripts
+  (`getComputedStyle`, element sizes), `PerformanceObserver`, cookies and
   saved `localStorage` for scripts, request headers set by scripts, and
-  methods other than GET and POST. Measured on the G5: 11-23 MB of memory
+  methods other than GET and POST. Scripts never see `Set-Cookie` response
+  headers. Measured on the G5: 11-23 MB of memory
   for the test page, Hacker News and Wikipedia.
 - Tap-to-load images: pages show "[image]" controls, and an image loads when
   you click it. Images are decoded straight to window size, at most 640 px
@@ -140,7 +144,9 @@ Find (Cmd-F) and text size:
   forms (logins, text areas, checkboxes, radio buttons, menus) show as
   "[Form: title]" and open a panel with every field; GET and POST both work.
   A POST is sent once, on a fresh connection, and never resent from the
-  cache. Forms that upload files say so and are not sent.
+  cache. Forms that upload files say so and are not sent. On a page that
+  runs scripts, the panel shows where the form sends before the page's
+  `onsubmit` code runs, and that code can change it.
 - Downloads. A link to a file (not a page) goes to `~/Downloads`, never
   overwriting a file ("name 2.zip"). Several can run while you browse, each
   on its own connection. Pause and Resume use HTTP Range requests, checked

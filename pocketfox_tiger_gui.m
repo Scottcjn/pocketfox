@@ -272,13 +272,20 @@ typedef struct PfScript {
     char         *navURL;       /* location.href = ...: acted on after the call */
     int           navReplace;
     int           histDelta;    /* history.back()/forward() */
-    int           submits;      /* form.submit() calls (not supported yet) */
+    PfNode       *subForm;      /* a form a script submitted (sent after the call) ... */
+    PfNode       *subButton;    /* ... and its submitter, or NULL. Removed nodes
+                                   stay valid until pf_jsdom_reclaim (jsRenderNow) */
+    PfNode      **fnodes;       /* the drawn page's forms and controls, by key */
+    size_t        nfnodes;
+    int           keyedSeq;     /* renderSeq of the drawing whose forms carry these keys */
     int           dirty;        /* the document changed: draw it again */
     PfNode      **links;        /* the drawn page's <a href> elements ... */
     char        **hrefs;        /* ... and their real href values */
     size_t        nlinks;
     NSMutableArray *early;      /* network results that came before onMain */
 } PfScript;
+
+static char *js_keyed_html(PfNode *root, PfNode ***nodes_out, size_t *n_out, size_t *len_out);
 
 /* One XMLHttpRequest / fetch() on its own thread. */
 typedef struct {
@@ -354,6 +361,7 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
     NSTimer      *jsTimer;
     NSMutableArray *netJobs;    /* NSValue(PfNetJob *) in flight */
     BOOL          jsRender;     /* showRenderedHTML is drawing the scripted document */
+    BOOL          modalForm;    /* a form panel or search prompt is up: hold script work */
     BOOL          renderPending;
     double        lastJsRender;
 }
@@ -385,6 +393,14 @@ static NSMutableArray *g_browsers;         /* every open browser window's contro
 - (void)submitForm:(int)idx;
 - (void)runFormPanel:(const PfForm *)f;
 - (void)sendForm:(const PfForm *)f submit:(int)submitIndex;
+- (BOOL)sendForm:(const PfForm *)f values:(const char *const *)values checked:(const int *)checked
+          submit:(int)submitIndex;
+- (BOOL)jsOwnsForm:(const PfForm *)f;
+- (void)jsSubmitForm:(const PfForm *)f values:(const char *const *)values
+             checked:(const int *)checked submit:(int)submitIndex;
+- (BOOL)sendFormHTML:(const char *)html length:(size_t)len submitterKey:(int)key;
+- (BOOL)jsSendFormNode:(PfNode *)form submitter:(PfNode *)submitter;
+- (void)jsResumeHeld;
 - (BOOL)formAction:(const PfForm *)f into:(char *)buf size:(size_t)bufsz;
 - (NSString *)promptWithTitle:(NSString *)title;
 - (void)loadImage:(NSString *)linkValue;
@@ -1476,8 +1492,30 @@ static NSFont *font_for_style(unsigned style) {
         return;
     }
     if (f->simple) {           /* a search box: one question, sent as a link */
-        NSString *text = [self promptWithTitle:@"Search this site for:"];
+        NSString *text;
         char url[4096];
+        int seq = renderSeq;
+        modalForm = YES;       /* scripts must not change the page meanwhile */
+        text = [self promptWithTitle:@"Search this site for:"];
+        modalForm = NO;
+        if (seq != renderSeq) { [self jsResumeHeld]; return; }   /* page gone (f with it) */
+        if (text && [self jsOwnsForm:f]) {
+            const char **values = (const char **)calloc(f->nfields + 1, sizeof(char *));
+            size_t i;
+            if (values) {
+                for (i = 0; i < f->nfields; i++)
+                    if (!strcmp(f->fields[i].name, f->field) &&
+                        f->fields[i].type != PF_FIELD_HIDDEN && f->fields[i].type != PF_FIELD_SUBMIT) {
+                        values[i] = [text UTF8String];
+                        break;
+                    }
+                [self jsSubmitForm:f values:values checked:NULL submit:-1];
+                free((void *)values);
+            }
+            [self jsResumeHeld];
+            return;
+        }
+        [self jsResumeHeld];
         if (!text || ![self formAction:f into:action size:sizeof(action)]) return;
         if (pf_form_url(action, f, [text UTF8String], url, sizeof(url)) != 0 ||
             strlen(url) >= 2048) {
@@ -1562,7 +1600,7 @@ static float field_height(const PfField *x) {
     NSTextField *heading;
     float docH = 0, y, viewH, W = FORM_LABEL_W + FORM_CTRL_W + 40;
     size_t i, nsubmit = 0;
-    int rc;
+    int rc, seq;
     id first = nil;
 
     /* A load finishing while the panel is up (performSelectorOnMainThread
@@ -1743,21 +1781,24 @@ static float field_height(const PfField *x) {
     }
     if (first) [p setInitialFirstResponder:first];
     [p center];
+    seq = renderSeq;
+    modalForm = YES;       /* scripts must not change the page meanwhile */
     rc = [NSApp runModalForWindow:p];
+    modalForm = NO;
     [p orderOut:nil];
-    if (rc != 0) [self sendForm:f submit:rc - FORM_TAG_SUBMIT];
+    if (rc != 0 && seq == renderSeq) [self sendForm:f submit:rc - FORM_TAG_SUBMIT];
     [formControls release];
     formControls = nil;
     [p release];
+    [self jsResumeHeld];
 }
 
-/* Read the panel's controls back and send the form. */
+/* Read the panel's controls back and send the form: through the page's
+ * scripts when it has them (see jsSubmitForm), else straight away. */
 - (void)sendForm:(const PfForm *)f submit:(int)submitIndex {
     const char **values = (const char **)calloc(f->nfields + 1, sizeof(char *));
     int *checked = (int *)calloc(f->nfields + 1, sizeof(int));
-    size_t i, cap;
-    char action[2048];
-    char *body = NULL;
+    size_t i;
 
     if (!values || !checked) goto done;
     for (i = 0; i < f->nfields && i < [formControls count]; i++) {
@@ -1773,6 +1814,24 @@ static float field_height(const PfField *x) {
             values[i] = [[c stringValue] UTF8String];
     }
     if (submitIndex < 0) submitIndex = -1;
+    if ([self jsOwnsForm:f])
+        [self jsSubmitForm:f values:values checked:checked submit:submitIndex];
+    else
+        [self sendForm:f values:values checked:checked submit:submitIndex];
+done:
+    free((void *)values);
+    free(checked);
+}
+
+/* Encode form f (values/checked override its fields, as for
+ * pf_form_encode) and go there. Returns YES if a navigation started. */
+- (BOOL)sendForm:(const PfForm *)f values:(const char *const *)values checked:(const int *)checked
+          submit:(int)submitIndex {
+    size_t cap;
+    char action[2048];
+    char *body = NULL;
+    BOOL went = NO;
+
     if (![self formAction:f into:action size:sizeof(action)]) goto done;
     for (cap = 16384; cap <= 1048576; cap *= 8) {   /* big textareas need room */
         free(body);
@@ -1789,6 +1848,7 @@ static float field_height(const PfField *x) {
         [self setStatus:@"Sending form..."];
         [self navigateTo:[NSString stringWithUTF8String:action] pushHistory:YES
                     post:[NSData dataWithBytes:body length:strlen(body)]];
+        went = YES;
     } else {
         char url[4096];
         if (pf_form_get_url(action, body, url, sizeof(url)) != 0 || strlen(url) >= 2048) {
@@ -1796,11 +1856,181 @@ static float field_height(const PfField *x) {
             goto done;
         }
         [self navigateTo:[NSString stringWithUTF8String:url] pushHistory:YES];
+        went = YES;
     }
 done:
     free(body);
-    free((void *)values);
-    free(checked);
+    return went;
+}
+
+/* ---- Forms on a page that runs scripts ---- */
+
+/* f is from the drawing of the scripted document whose keys js holds. */
+- (BOOL)jsOwnsForm:(const PfForm *)f {
+    PfScript *s = js;
+    return s && s->onMain && !s->inCall && s->keyedSeq == renderSeq && f->key >= 0 &&
+           (size_t)f->key < s->nfnodes && pf_node_is(s->fnodes[f->key], "form");
+}
+
+static PfNode *js_field_node(PfScript *s, const PfField *x, const char *tag) {
+    if (x->key < 0 || (size_t)x->key >= s->nfnodes || !pf_node_is(s->fnodes[x->key], tag))
+        return NULL;
+    return s->fnodes[x->key];
+}
+
+/* The user sent form f: put what they entered into its elements (with
+ * input and change events, as typing would), fire the submit through the
+ * page's handlers, and if none stopped it send the form as it then is. */
+- (void)jsSubmitForm:(const PfForm *)f values:(const char *const *)values
+             checked:(const int *)checked submit:(int)submitIndex {
+    PfScript *s = js;
+    PfNode *form = s->fnodes[f->key], *submitter = NULL, *n;
+    size_t i;
+    int go;
+
+    s->inCall++;
+    for (i = 0; !s->dead && i < f->nfields; i++) {
+        const PfField *x = &f->fields[i];
+        const char *v = values ? values[i] : NULL;
+        int changed = 0;
+        n = NULL;
+        switch (x->type) {
+        case PF_FIELD_HIDDEN:
+        case PF_FIELD_SUBMIT:
+            break;
+        case PF_FIELD_TEXTAREA:
+            if (v && (n = js_field_node(s, x, "textarea"))) {
+                char *old = pf_node_text_content(n, NULL);
+                changed = !old || strcmp(old, v) != 0;
+                pf_free(old);
+                if (changed) pf_node_set_text_content(n, v, strlen(v));
+            }
+            break;
+        case PF_FIELD_CHECKBOX:
+        case PF_FIELD_RADIO:
+            if (checked && (n = js_field_node(s, x, "input")) &&
+                !checked[i] != !pf_attr_has(n, "checked")) {
+                if (checked[i]) pf_attr_set(n, "checked", "", 0);
+                else pf_attr_remove(n, "checked");
+                changed = 1;
+            }
+            break;
+        case PF_FIELD_SELECT:
+            /* the k-th option the renderer listed: the enabled ones, in order */
+            if (checked && (n = js_field_node(s, x, "select"))) {
+                PfNodeList *opts = NULL;
+                size_t j, at = 0;
+                if (pf_node_query_selector_all(n, "option", &opts) == PF_DOM_OK && opts) {
+                    for (j = 0; j < opts->count; j++) {
+                        PfNode *o = opts->items[j];
+                        int want;
+                        if (pf_attr_has(o, "disabled")) continue;
+                        want = (int)at++ == checked[i];
+                        if (want != pf_attr_has(o, "selected")) {
+                            if (want) pf_attr_set(o, "selected", "", 0);
+                            else pf_attr_remove(o, "selected");
+                            changed = 1;
+                        }
+                    }
+                    pf_nodelist_free(opts);
+                }
+            }
+            break;
+        default:   /* text-like inputs */
+            if (v && (n = js_field_node(s, x, "input"))) {
+                size_t ol;
+                const char *old = pf_attr_get(n, "value", &ol);
+                changed = !old || ol != strlen(v) || memcmp(old, v, ol) != 0;
+                if (changed) pf_attr_set(n, "value", v, strlen(v));
+            }
+            break;
+        }
+        if (changed) {
+            pf_jsdom_dispatch(s->page, n, "input", PF_JSDOM_EV_BUBBLES);
+            if (!s->dead)
+                pf_jsdom_dispatch(s->page, n, "change", PF_JSDOM_EV_BUBBLES);
+        }
+    }
+    if (!s->dead && submitIndex >= 0 && (size_t)submitIndex < f->nfields) {
+        const PfField *x = &f->fields[submitIndex];
+        if (!(submitter = js_field_node(s, x, "input")))
+            submitter = js_field_node(s, x, "button");
+    }
+    /* f belongs to formPage: nothing below may use it (a script can end
+       the page) */
+    f = NULL;
+    go = 0;
+    if (!s->dead)
+        go = submitter ? pf_jsdom_click(s->page, submitter) : pf_jsdom_submit(s->page, form);
+    s->inCall--;
+    if (s->dead) { [self jsFree:s]; return; }
+    if ([self jsAfterCall]) return;            /* the scripts went somewhere */
+    if (!go) {
+        [self setStatus:@"Not sent: the page stopped this form (it may say why)"];
+        return;
+    }
+    [self jsSendFormNode:form submitter:submitter];
+}
+
+/* Send a form element as it is in the document now (no script runs).
+ * Returns YES if a navigation started. */
+- (BOOL)jsSendFormNode:(PfNode *)form submitter:(PfNode *)submitter {
+    PfNode **nodes = NULL;
+    size_t nn = 0, len = 0, k;
+    int key = -1;
+    BOOL went;
+    char *html = js_keyed_html(form, &nodes, &nn, &len);
+    if (!html) {
+        [self setStatus:@"Out of memory sending the form"];
+        return NO;
+    }
+    for (k = 0; submitter && k < nn; k++)
+        if (nodes[k] == submitter) { key = (int)k; break; }
+    free(nodes);
+    went = [self sendFormHTML:html length:len submitterKey:key];
+    pf_free(html);
+    return went;
+}
+
+/* Send a form given as the HTML of its element (from js_keyed_html, so
+ * the form is key 0 and the submitter has key 'key', or -1 for none).
+ * Returns YES if a navigation started. */
+- (BOOL)sendFormHTML:(const char *)html length:(size_t)len submitterKey:(int)key {
+    PfPage *pg = pf_render_page_opts(html, len, 0);
+    const PfForm *f = NULL;
+    size_t i;
+    int idx = -1;
+    BOOL went = NO;
+    if (pg)
+        for (i = 0; i < pg->nforms && !f; i++)
+            if (pg->forms[i].key == 0) f = &pg->forms[i];
+    if (!f) [self setStatus:@"Could not read the form the page sent"];
+    else if (f->unsupported) [self setStatus:@"This form uploads files, which PocketFox cannot send"];
+    else {
+        for (i = 0; key >= 0 && i < f->nfields; i++)
+            if (f->fields[i].type == PF_FIELD_SUBMIT && f->fields[i].key == key) idx = (int)i;
+        went = [self sendForm:f values:NULL checked:NULL submit:idx];
+    }
+    pf_page_free(pg);
+    return went;
+}
+
+/* Network results held while a form panel was up: hand them over now. */
+- (void)jsResumeHeld {
+    PfScript *s = js;
+    NSMutableArray *held;
+    unsigned i;
+    if (!s || !s->onMain || s->inCall || !s->early) return;
+    held = s->early;
+    s->early = nil;
+    s->inCall++;
+    for (i = 0; i < [held count]; i++)
+        [self jsDeliver:(PfNetJob *)[[held objectAtIndex:i] pointerValue]];
+    [held release];
+    pf_jsdom_pump(s->page);
+    s->inCall--;
+    if (s->dead) { [self jsFree:s]; return; }
+    [self jsAfterCall];
 }
 
 /* ---- Tap-to-load images ---- */
@@ -2361,9 +2591,70 @@ static void js_history_go(void *ctx, int delta) {
     ((PfScript *)ctx)->histDelta = delta;
 }
 
+/* Serialize root with every form and form control in it carrying
+ * data-pocketfox-key = its index in *nodes_out (malloc'd), so the forms the
+ * renderer reads from the HTML can be traced back to their elements. The
+ * attributes are put back as they were before this returns: scripts never
+ * see them. NULL on allocation failure. */
+static char *js_keyed_html(PfNode *root, PfNode ***nodes_out, size_t *n_out, size_t *len_out) {
+    PfNode *n, **nodes = NULL;
+    char **saved = NULL, *html = NULL;
+    size_t cnt = 0, cap = 0, k;
+    int ok = 1;
+    for (n = root; n; ) {
+        PfNode *next;
+        if (pf_node_type(n) == PF_NODE_ELEMENT &&
+            (pf_node_is(n, "form") || pf_node_is(n, "input") || pf_node_is(n, "select") ||
+             pf_node_is(n, "textarea") || pf_node_is(n, "button"))) {
+            char id[24];
+            size_t ol;
+            const char *old = pf_attr_get(n, PF_KEY_ATTR, &ol);
+            if (cnt == cap) {
+                size_t nc = cap ? cap * 2 : 32;
+                PfNode **nn = (PfNode **)realloc(nodes, nc * sizeof(PfNode *));
+                char **ns = nn ? (char **)realloc(saved, nc * sizeof(char *)) : NULL;
+                if (nn) nodes = nn;
+                if (ns) { saved = ns; cap = nc; }
+            }
+            if (cnt == cap || cnt >= 1000000) { ok = 0; break; }
+            saved[cnt] = NULL;
+            if (old) {
+                if (!(saved[cnt] = (char *)malloc(ol + 1))) { ok = 0; break; }
+                memcpy(saved[cnt], old, ol);
+                saved[cnt][ol] = '\0';
+            }
+            snprintf(id, sizeof(id), "%lu", (unsigned long)cnt);
+            if (pf_attr_set(n, PF_KEY_ATTR, id, strlen(id)) != PF_DOM_OK) {
+                free(saved[cnt]);
+                ok = 0;
+                break;
+            }
+            nodes[cnt++] = n;
+        }
+        if ((next = pf_node_first_child(n)) != NULL) { n = next; continue; }
+        while (n && n != root && !pf_node_next_sibling(n)) n = pf_node_parent(n);
+        n = (n && n != root) ? pf_node_next_sibling(n) : NULL;
+    }
+    if (ok) html = pf_node_outer_html(root, len_out);
+    for (k = 0; k < cnt; k++) {
+        if (saved[k]) pf_attr_set(nodes[k], PF_KEY_ATTR, saved[k], strlen(saved[k]));
+        else pf_attr_remove(nodes[k], PF_KEY_ATTR);
+        free(saved[k]);
+    }
+    free(saved);
+    if (!html) { free(nodes); return NULL; }
+    *nodes_out = nodes;
+    *n_out = cnt;
+    return html;
+}
+
+/* form.submit(), requestSubmit(), a scripted click on a submit button:
+ * recorded only (the tree must not change inside a callback); jsAfterCall
+ * sends the form as it is when the call ends. */
 static void js_submit(void *ctx, PfNode *form, PfNode *submitter) {
-    (void)form; (void)submitter;
-    ((PfScript *)ctx)->submits++;
+    PfScript *s = (PfScript *)ctx;
+    s->subForm = form;
+    s->subButton = submitter;
 }
 
 static void js_changed(void *ctx) {
@@ -2503,6 +2794,9 @@ static pthread_mutex_t js_new_lock = PTHREAD_MUTEX_INITIALIZER;
     /* A page detected as needing JavaScript is drawn again even if nothing
      * changed, to replace its "Running..." note. */
     if (lastDetStyle == PF_STYLE_SCRIPT) s->dirty = 1;
+    /* So is a page with forms: drawn from the document, its forms carry
+     * keys, and sending one goes through the page's own handlers. */
+    if (formPage) s->dirty = 1;
     [self jsAfterCall];
 }
 
@@ -2513,6 +2807,7 @@ static pthread_mutex_t js_new_lock = PTHREAD_MUTEX_INITIALIZER;
     PfScript *s = js;
     NSString *nav = nil;
     int replace, delta;
+    PfNode *subForm, *subButton;
     if (!s || !s->onMain || s->inCall) return NO;
     /* Take every request first: navigating can show a cached page at once,
      * which tears this page down (s is freed). */
@@ -2522,18 +2817,28 @@ static pthread_mutex_t js_new_lock = PTHREAD_MUTEX_INITIALIZER;
     free(s->navURL);
     s->navURL = NULL;
     s->histDelta = 0;
-    if (s->submits) {
-        s->submits = 0;
-        [self setStatus:@"The page tried to send a form by script; PocketFox cannot do that yet"];
+    subForm = s->subForm;
+    subButton = s->subButton;
+    s->subForm = s->subButton = NULL;
+    if (subForm) {      /* a form sent by script goes first */
+        if ([self jsSendFormNode:subForm submitter:subButton]) {
+            [self jsArmTimer];   /* in case the page stays (download, Stop) */
+            return YES;
+        }
     }
+    /* After a navigation the page may yet stay (a download, Stop, no
+     * history to go back to): keep its timers going. If it went, js is
+     * already the next page (or NULL) and jsArmTimer does no harm. */
     if ([nav hasPrefix:@"http://"] || [nav hasPrefix:@"https://"]) {
         viewSource = 0;
         [self navigateTo:nav pushHistory:!replace];
+        [self jsArmTimer];
         return YES;
     }
     if (delta) {
         if (delta < 0) [self backAction:nil];
         else [self forwardAction:nil];
+        [self jsArmTimer];
         return YES;
     }
     if (s->dirty) {
@@ -2620,7 +2925,13 @@ static pthread_mutex_t js_new_lock = PTHREAD_MUTEX_INITIALIZER;
         while (n && n != root && !pf_node_next_sibling(n)) n = pf_node_parent(n);
         n = (n && n != root) ? pf_node_next_sibling(n) : NULL;
     }
-    html = pf_node_outer_html(root, &len);
+    /* forms and controls carry keys too: a form the user sends from this
+       drawing is then sent through its element (onsubmit, its own values) */
+    free(s->fnodes);
+    s->fnodes = NULL;
+    s->nfnodes = 0;
+    html = js_keyed_html(root, &s->fnodes, &s->nfnodes, &len);
+    if (!html) html = pf_node_outer_html(root, &len);
     for (k = 0; k < s->nlinks; k++)
         pf_attr_set(s->links[k], "href", s->hrefs[k], strlen(s->hrefs[k]));
     if (!html) return;
@@ -2629,6 +2940,7 @@ static pthread_mutex_t js_new_lock = PTHREAD_MUTEX_INITIALIZER;
     jsRender = YES;
     [self showRenderedHTML:html length:len baseURL:pageURL];
     jsRender = NO;
+    s->keyedSeq = renderSeq;
     pf_extract_title(html, len, pageTitle, sizeof(pageTitle));
     if (pageTitle[0])
         [window setTitle:[NSString stringWithFormat:@"%@ - PocketFox", js_str(pageTitle)]];
@@ -2708,7 +3020,8 @@ static pthread_mutex_t js_new_lock = PTHREAD_MUTEX_INITIALIZER;
         free(j);
         return;
     }
-    if (!s->onMain) {   /* the first scripts are still running: keep it */
+    if (!s->onMain || modalForm) {   /* first scripts still running, or a form
+                                        panel is up (the page must stay put): keep it */
         if (!s->early) s->early = [[NSMutableArray alloc] init];
         [s->early addObject:v];
         return;
@@ -2787,6 +3100,7 @@ static pthread_mutex_t js_new_lock = PTHREAD_MUTEX_INITIALIZER;
     for (k = 0; k < s->nlinks; k++) free(s->hrefs[k]);
     free(s->hrefs);
     free(s->links);
+    free(s->fnodes);
     for (i = 0; i < [s->early count]; i++) {
         PfNetJob *j = (PfNetJob *)[[s->early objectAtIndex:i] pointerValue];
         http_response_free(j->resp);

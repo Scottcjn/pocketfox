@@ -2185,6 +2185,89 @@ static void test_fetch_list(void) {
     close_page();
 }
 
+static void test_inert_documents(void) {
+    section("inert documents: createHTMLDocument, DOMParser");
+    open_page("<head><title>Main</title></head><body><div id=out></div>"
+              "<script>var ran = 0;</script></body>");
+    pf_jsdom_run_scripts(page);
+    expect("implementation exists",
+           "console.log(typeof document.implementation.createHTMLDocument)",
+           "function\n");
+    expect("empty document has head and body",
+           "var d = document.implementation.createHTMLDocument('');"
+           "console.log(d.nodeType, d.documentElement.nodeName, "
+           "!!d.head, !!d.body, d.body.childNodes.length)",
+           "9 HTML true true 0\n");
+    expect("title argument",
+           "console.log(document.implementation.createHTMLDocument('T x')"
+           ".title, document.title)", "T x Main\n");
+    /* jQuery's support test and parseHTML */
+    expect("jQuery support.createHTMLDocument",
+           "var b = document.implementation.createHTMLDocument('').body;"
+           "b.innerHTML = '<form></form><form></form>';"
+           "console.log(b.childNodes.length === 2)", "true\n");
+    expect("jQuery parseHTML flow: base stays in the inert head",
+           "var c = document.implementation.createHTMLDocument('');"
+           "var base = c.createElement('base');"
+           "base.href = 'http://elsewhere.example/';"
+           "c.head.appendChild(base);"
+           "var t = c.createDocumentFragment().appendChild(c.createElement('div'));"
+           "t.innerHTML = '<p class=x>hi <a href=q>q</a></p>"
+           "<script>ran = 1</script><img src=x onerror=\"ran = 2\">';"
+           "var p = t.firstChild;"
+           "document.getElementById('out').appendChild(p);"
+           "console.log(document.querySelector('#out p.x').textContent,"
+           " document.baseURI, ran)",
+           "hi q http://example.com/dir/page.html?q=1#top 0\n");
+    expect("lookups stay inside the inert document",
+           "var d = document.implementation.createHTMLDocument('');"
+           "d.body.innerHTML = '<i id=out>in</i>';"
+           "console.log(d.getElementById('out').textContent,"
+           " d.querySelectorAll('i').length,"
+           " document.getElementById('out').nodeName)", "in 1 DIV\n");
+    expect("DOMParser text/html",
+           "var d = new DOMParser().parseFromString("
+           "'<title>P</title><p>one</p><p>two</p>', 'text/html');"
+           "console.log(d.title, d.body.getElementsByTagName('p').length,"
+           " d.head.firstChild.nodeName, d instanceof Document)",
+           "P 2 TITLE true\n");
+    expect("DOMParser other types throw",
+           "try { new DOMParser().parseFromString('<a/>', 'text/xml') }"
+           "catch (e) { console.log(e.name) }", "TypeError\n");
+    expect("inert documents are not connected",
+           "var d = document.implementation.createHTMLDocument('');"
+           "console.log(d.body.isConnected, document.contains(d.body))",
+           "false false\n");
+    expect("no scripts ran", "console.log(ran)", "0\n");
+    close_page();
+
+    section("review: Set-Cookie never reaches scripts");
+    open_page("<body></body>");
+    pf_jsdom_run_scripts(page);
+    nreq = 0;
+    cap_reset();
+    ev("var x = new XMLHttpRequest(); x.open('GET', '/c');"
+       "x.onload = function () { console.log(JSON.stringify("
+       "x.getAllResponseHeaders()), x.getResponseHeader('set-cookie')) };"
+       "x.send(); fetch('/d').then(function (r) {"
+       " console.log('fetch', r.headers.get('Set-Cookie'), r.headers.get('x-b')) })");
+    check("two requests", nreq == 2);
+    if (nreq == 2) {
+        pf_jsdom_net_done(page, reqs[0].id, 200,
+                          "X-A: 1\r\nSet-Cookie: s=1; HttpOnly\r\n"
+                          "set-cookie2 : t=2\r\nSET-COOKIE:u=3\r\n"
+                          "Set-Cookie-Like: keep\r\n", "x", 1, NULL);
+        pf_jsdom_net_done(page, reqs[1].id, 200,
+                          "Set-Cookie: s=1\nX-B: 2\n", "y", 1, NULL);
+        pf_jsdom_pump(page);
+        pf_jsdom_pump(page);
+        check_str("cookies stripped, other headers kept", cap,
+                  "\"x-a: 1\\r\\nset-cookie-like: keep\\r\\n\" null\n"
+                  "fetch null 2\n");
+    }
+    close_page();
+}
+
 int main(void) {
     unsigned one = 1;
     printf("pocketfox_jsdom tests (%s, %s, %s-endian, %d-bit)\n",
@@ -2213,6 +2296,7 @@ int main(void) {
     test_tabs();
     test_form();
     test_fetch_list();
+    test_inert_documents();
     printf("\n%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;
 }

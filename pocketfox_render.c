@@ -1079,6 +1079,19 @@ static void set_label(Collect *c, size_t idx, const char *text, int rank) {
     c->rank[idx] = (unsigned char)rank;
 }
 
+/* The data-pocketfox-key attribute: a decimal number below 2^30, else -1. */
+static int key_attr(const char *a, const char *ae) {
+    char v[16];
+    size_t i;
+    long k = 0;
+    if (!get_attr(a, ae, PF_KEY_ATTR, v, sizeof(v)) || !v[0]) return -1;
+    for (i = 0; v[i]; i++) {
+        if (v[i] < '0' || v[i] > '9' || i >= 9) return -1;
+        k = k * 10 + (v[i] - '0');
+    }
+    return (int)k;
+}
+
 /* Add a field; value is taken over (may be NULL = ""). Returns its index,
  * or -1 if the form is full or allocation failed. */
 static int add_field(Collect *c, int type, const char *nm, char *value,
@@ -1107,6 +1120,7 @@ static int add_field(Collect *c, int type, const char *nm, char *value,
         return -1;
     }
     f->nfields++;
+    fl->key = key_attr(a, ae);
     fl->required = get_attr(a, ae, "required", NULL, 0);
     c->rank[idx] = 255;
     if (type == PF_FIELD_SUBMIT) return (int)idx;   /* caller labels it */
@@ -1231,6 +1245,7 @@ static int form_collect(const char *html, size_t len, size_t s, const char *fa,
 
     if (!get_attr(fa, fae, "action", v, sizeof(v))) v[0] = '\0';
     f->action = dupstr(v);
+    f->key = key_attr(fa, fae);
     f->method = PF_FORM_GET;
     if (get_attr(fa, fae, "method", v, sizeof(v))) {
         if (!strcasecmp(v, "post")) f->method = PF_FORM_POST;

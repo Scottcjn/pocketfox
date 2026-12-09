@@ -92,6 +92,25 @@ static int str_is(const char *a, const char *b) { return a && b && strcmp(a, b) 
 
 static void test_full_forms(void) {
     char out[512];
+    {   /* data-pocketfox-key: set by the browser when scripts run */
+        const char *h = "<form data-pocketfox-key=7 action=/a>"
+                        "<input name=q data-pocketfox-key=12>"
+                        "<input name=r data-pocketfox-key=x1>"
+                        "<input name=s data-pocketfox-key=9999999999>"
+                        "<input name=t><button data-pocketfox-key=\" 3 \">Go</button></form>";
+        PfPage *pg = page_of(h);
+        PfForm *f = pg && pg->nforms == 1 ? &pg->forms[0] : NULL;
+        check(f && f->key == 7 && f->nfields == 5 && f->fields[0].key == 12 &&
+              f->fields[1].key == -1 && f->fields[2].key == -1 &&
+              f->fields[3].key == -1 && f->fields[4].key == 3,
+              "form and field keys read from data-pocketfox-key");
+        pf_page_free(pg);
+        pg = page_of("<form action=/b><input name=q></form>");
+        f = pg && pg->nforms == 1 ? &pg->forms[0] : NULL;
+        check(f && f->key == -1 && f->nfields == 1 && f->fields[0].key == -1,
+              "no key attribute: -1");
+        pf_page_free(pg);
+    }
     {
         const char *h = "<p>Sign in</p><form method=POST action=/login>"
                         "<input type=hidden name=goto value=news>"

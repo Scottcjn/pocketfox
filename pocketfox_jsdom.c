@@ -2438,6 +2438,55 @@ PF_NATIVE(pf_n_net_cancel)
     return JS_UNDEFINED;
 }
 
+/* A copy of a response's header lines without Set-Cookie / Set-Cookie2:
+ * scripts must never see them (fetch and XHR hide them in browsers too, and
+ * they would expose HttpOnly cookies). */
+static char *pf_strip_set_cookie(const char *h)
+{
+    size_t n = strlen(h);
+    char *out = (char *)malloc(n + 1), *o;
+    const char *p = h, *e, *nx;
+    static const char *const drop[2] = { "set-cookie:", "set-cookie2:" };
+    size_t k, j, dl;
+    int skip;
+
+    if (out == NULL)
+        return NULL;
+    o = out;
+    while (*p != '\0') {
+        e = strchr(p, '\n');
+        nx = (e != NULL) ? e + 1 : p + strlen(p);
+        skip = 0;
+        for (k = 0; k < 2 && !skip; k++) {
+            dl = strlen(drop[k]);
+            for (j = 0; j < dl && p + j < nx; j++) {
+                char c = p[j];
+                if (c >= 'A' && c <= 'Z')
+                    c = (char)(c - 'A' + 'a');
+                if (c != drop[k][j])
+                    break;
+            }
+            /* "Set-Cookie :" (space before the colon) counts too */
+            if (j == dl - 1 && p + j < nx) {
+                const char *q = p + j;
+                while (q < nx && (*q == ' ' || *q == '\t'))
+                    q++;
+                if (q < nx && *q == ':')
+                    j = dl;
+            }
+            if (j == dl)
+                skip = 1;
+        }
+        if (!skip) {
+            memcpy(o, p, (size_t)(nx - p));
+            o += nx - p;
+        }
+        p = nx;
+    }
+    *o = '\0';
+    return out;
+}
+
 void pf_jsdom_net_done(PfJsPage *pg, int id, int status, const char *headers,
                        const char *body, size_t len, const char *error)
 {
@@ -2454,7 +2503,7 @@ void pf_jsdom_net_done(PfJsPage *pg, int id, int status, const char *headers,
         error = "response too large";
     if (error == NULL) {
         r->status = status;
-        r->headers = pf_strdup((headers != NULL) ? headers : "");
+        r->headers = pf_strip_set_cookie((headers != NULL) ? headers : "");
         r->body = pf_memdup0((body != NULL) ? body : "",
                              (body != NULL) ? len : 0);
         r->body_len = (body != NULL) ? len : 0;

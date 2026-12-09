@@ -1583,6 +1583,126 @@ var writeBuf = '';
 })(Document.prototype);
 
 /*
+ * Inert documents: document.implementation.createHTMLDocument() and
+ * DOMParser.parseFromString(s, 'text/html').
+ *
+ * There is one native document per page, so an inert document is a
+ * detached <html> element in it with a Document-like object in front.
+ * Libraries (jQuery.parseHTML, sanitizers) use these to parse markup
+ * without running it: nothing in a detached tree is loaded or run, and its
+ * nodes can be moved into the real document unchanged. Differences from a
+ * browser: a node's ownerDocument is still the page's document, and only
+ * the members below are provided.
+ */
+function InertDocument() { illegal(); }
+InertDocument.prototype = Object.create(Document.prototype, { constructor: {
+    value: InertDocument, writable: true, configurable: true } });
+function inertDocument(html) {
+    var d = Object.create(InertDocument.prototype),
+        root = N.createElement('html');
+    hide(d, '_root', root);
+    if (html === undefined) {
+        N.appendChild.call(root, N.createElement('head'));
+        N.appendChild.call(root, N.createElement('body'));
+    } else {
+        N.setInner.call(root, String(html));   /* head and body implied */
+    }
+    return d;
+}
+(function (P) {
+    function root(d) {
+        if (!(d instanceof InertDocument)) throw new TypeError('Illegal invocation');
+        return d._root;
+    }
+    function part(d, tag) {
+        var c = N.firstChild.call(root(d));
+        while (c && !(N.nodeType.call(c) === 1 && tagOf(c) === tag))
+            c = N.nextSibling.call(c);
+        return c;
+    }
+    getter(P, 'nodeType', function () { return 9; });
+    getter(P, 'nodeName', function () { return '#document'; });
+    getter(P, 'ownerDocument', function () { return null; });
+    getter(P, 'parentNode', function () { return null; });
+    getter(P, 'parentElement', function () { return null; });
+    getter(P, 'isConnected', function () { return false; });
+    getter(P, 'documentElement', function () { return root(this); });
+    getter(P, 'firstChild', function () { return root(this); });
+    getter(P, 'lastChild', function () { return root(this); });
+    getter(P, 'firstElementChild', function () { return root(this); });
+    getter(P, 'childNodes', function () { return [root(this)]; });
+    getter(P, 'children', function () { return [root(this)]; });
+    getter(P, 'head', function () { return part(this, 'head'); });
+    getter(P, 'body', function () { return part(this, 'body'); });
+    getter(P, 'doctype', function () { return null; });
+    getter(P, 'defaultView', function () { return null; });
+    getter(P, 'location', function () { return null; });
+    getter(P, 'readyState', function () { return 'complete'; });
+    getter(P, 'URL', function () { return 'about:blank'; });
+    getter(P, 'documentURI', function () { return 'about:blank'; });
+    getter(P, 'activeElement', function () { return null; });
+    accessor(P, 'cookie', function () { return ''; }, function () {});
+    accessor(P, 'title', function () {
+        var t = N.querySelector.call(root(this), 'title');
+        return t ? N.getText.call(t).replace(/\s+/g, ' ').trim() : '';
+    }, function (v) {
+        var t = N.querySelector.call(root(this), 'title'), h;
+        if (!t) {
+            h = part(this, 'head');
+            if (!h) return;
+            t = N.createElement('title');
+            N.appendChild.call(h, t);
+        }
+        N.setText.call(t, String(v));
+    });
+    function onRoot(fn) {
+        return function () { return fn.apply(root(this), arguments); };
+    }
+    method(P, 'querySelector', onRoot(function (s) {
+        return N.querySelector.call(this, String(s)); }));
+    method(P, 'querySelectorAll', onRoot(function (s) {
+        return N.querySelectorAll.call(this, String(s)); }));
+    method(P, 'getElementsByTagName', onRoot(function (t) {
+        return N.byTag.call(this, String(t)); }));
+    method(P, 'getElementsByClassName', onRoot(function (c) {
+        return byClass(this, c); }));
+    method(P, 'getElementsByName', onRoot(function (name) {
+        return N.querySelectorAll.call(this, '[name="' +
+            String(name).replace(/["\\]/g, '\\$&') + '"]'); }));
+    method(P, 'getElementById', onRoot(function (id) {
+        return id === '' ? null : N.querySelector.call(this,
+            '[id="' + String(id).replace(/["\\]/g, '\\$&') + '"]'); }));
+    method(P, 'contains', onRoot(function (n) {
+        return n === this || (isNode(n) && N.contains.call(this, n)); }));
+    method(P, 'hasChildNodes', function () { return true; });
+    method(P, 'write', function () {});
+    method(P, 'writeln', function () {});
+    method(P, 'addEventListener', function () {});
+    method(P, 'removeEventListener', function () {});
+    method(P, 'dispatchEvent', function () { return true; });
+})(InertDocument.prototype);
+
+var implementation = {};
+method(implementation, 'createHTMLDocument', function (title) {
+    var d = inertDocument();
+    if (title !== undefined) d.title = title;
+    return d;
+});
+method(implementation, 'hasFeature', function () { return true; });
+getter(Document.prototype, 'implementation', function () {
+    return implementation; });
+
+function DOMParser() {
+    if (!(this instanceof DOMParser))
+        throw new TypeError("Constructor DOMParser requires 'new'");
+}
+method(DOMParser.prototype, 'parseFromString', function (s, type) {
+    if (String(type).toLowerCase() !== 'text/html')
+        throw new TypeError('DOMParser: only text/html is supported');
+    return inertDocument(s);
+});
+
+/*
  * document.write() without a streaming parser.
  *
  * The document is parsed completely before the first script runs, so what a
@@ -1744,6 +1864,7 @@ G.dispatchEvent = etDispatch;
                 Event, DOMException, URL, URLSearchParams, DOMTokenList][i];
     });
 G.HTMLDocument = Document;
+G.DOMParser = DOMParser;
 G.HTMLCollection = NodeList;
 G.CSS = { escape: cssEscape, supports: function () { return false; } };
 
