@@ -7,7 +7,7 @@
 # bypassing Tiger's broken OpenSSL and Python SSL issues entirely.
 #
 # Target: PowerPC Mac OS X Tiger (10.4) / Leopard (10.5)
-# SSL Backend: mbedTLS 2.28 LTS (portable, C89 compatible)
+# SSL Backend: mbedTLS 4.1 LTS (TLS 1.2 + 1.3)
 #
 # Usage:
 #   ./build_pocketfox.sh all          # Full build
@@ -20,8 +20,8 @@
 set -e  # Exit on error
 
 # Configuration
-MBEDTLS_VERSION="2.28.8"  # Last LTS with C89 support
-MBEDTLS_URL="https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v${MBEDTLS_VERSION}.tar.gz"
+MBEDTLS_VERSION="4.1.2"   # LTS, supported until March 2029
+MBEDTLS_URL="https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${MBEDTLS_VERSION}/mbedtls-${MBEDTLS_VERSION}.tar.bz2"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/pocketfox-build"
@@ -66,125 +66,12 @@ check_tiger() {
 # ==============================================================================
 
 build_mbedtls() {
+    # mbedTLS 4.1 LTS (TLS 1.2 + 1.3), built by the dedicated script: it
+    # checks the tarball's SHA-256 and works without CMake on Tiger's gcc.
     log "=== Building mbedTLS ${MBEDTLS_VERSION} for PowerPC ==="
-
-    mkdir -p "${BUILD_DIR}"
-    cd "${BUILD_DIR}"
-
-    # Download if needed
-    if [ ! -f "mbedtls-${MBEDTLS_VERSION}.tar.gz" ]; then
-        log "Downloading mbedTLS ${MBEDTLS_VERSION}..."
-
-        # Try curl first (available on Tiger)
-        if command -v curl &> /dev/null; then
-            curl -L -o "mbedtls-${MBEDTLS_VERSION}.tar.gz" "${MBEDTLS_URL}"
-        elif command -v wget &> /dev/null; then
-            wget -O "mbedtls-${MBEDTLS_VERSION}.tar.gz" "${MBEDTLS_URL}"
-        else
-            error "No curl or wget available!"
-        fi
-    fi
-
-    # Extract
-    if [ ! -d "${MBEDTLS_DIR}" ]; then
-        log "Extracting..."
-        tar xzf "mbedtls-${MBEDTLS_VERSION}.tar.gz"
-    fi
-
-    cd "${MBEDTLS_DIR}"
-
-    # Apply PowerPC Tiger patches
-    log "Applying PowerPC Tiger patches..."
-
-    # Patch config to disable problematic features
-    cat > library/ppc_config_patch.h << 'EOF'
-/* PowerPC Tiger mbedTLS Configuration Patch */
-#ifndef PPC_CONFIG_PATCH_H
-#define PPC_CONFIG_PATCH_H
-
-/* Disable hardware acceleration (use portable C) */
-#undef MBEDTLS_AESNI_C
-#undef MBEDTLS_PADLOCK_C
-#undef MBEDTLS_HAVE_SSE2
-
-/* Disable threading (Tiger's pthreads is old) */
-#undef MBEDTLS_THREADING_C
-#undef MBEDTLS_THREADING_PTHREAD
-
-/* Use filesystem for certs */
-#define MBEDTLS_FS_IO
-
-/* Time functions */
-#define MBEDTLS_HAVE_TIME
-#define MBEDTLS_HAVE_TIME_DATE
-
-/* Enable all cipher suites */
-#define MBEDTLS_SSL_ALL_ALERT_MESSAGES
-#define MBEDTLS_SSL_ENCRYPT_THEN_MAC
-#define MBEDTLS_SSL_EXTENDED_MASTER_SECRET
-#define MBEDTLS_SSL_RENEGOTIATION
-
-/* TLS 1.2 (modern enough, Tiger compatible) */
-#define MBEDTLS_SSL_PROTO_TLS1_2
-
-/* Disable TLS 1.3 (requires modern features) */
-#undef MBEDTLS_SSL_PROTO_TLS1_3
-
-/* Certificate parsing */
-#define MBEDTLS_X509_CRT_PARSE_C
-#define MBEDTLS_X509_CRL_PARSE_C
-#define MBEDTLS_PEM_PARSE_C
-#define MBEDTLS_BASE64_C
-
-#endif /* PPC_CONFIG_PATCH_H */
-EOF
-
-    # Include our patch in the main config
-    if ! grep -q "ppc_config_patch.h" include/mbedtls/mbedtls_config.h 2>/dev/null; then
-        # Try both possible config file names
-        CONFIG_FILE=""
-        if [ -f include/mbedtls/mbedtls_config.h ]; then
-            CONFIG_FILE="include/mbedtls/mbedtls_config.h"
-        elif [ -f include/mbedtls/config.h ]; then
-            CONFIG_FILE="include/mbedtls/config.h"
-        fi
-
-        if [ -n "${CONFIG_FILE}" ]; then
-            log "Patching ${CONFIG_FILE}..."
-            # Add include at the end before closing
-            echo '#include "ppc_config_patch.h"' >> "${CONFIG_FILE}"
-        fi
-    fi
-
-    # Build using make (CMake not available on old Tiger)
-    log "Building mbedTLS library..."
-
-    # Clean any previous build
-    make clean 2>/dev/null || true
-
-    # Build with PowerPC flags
-    make CC="${CC}" \
-         CFLAGS="${CFLAGS} -DMBEDTLS_CONFIG_FILE='\"ppc_config_patch.h\"'" \
-         AR="ar" \
-         lib -j2
-
-    # Install to our prefix
-    mkdir -p "${MBEDTLS_INSTALL}/lib"
-    mkdir -p "${MBEDTLS_INSTALL}/include"
-
-    cp library/*.a "${MBEDTLS_INSTALL}/lib/" 2>/dev/null || true
-    cp -r include/mbedtls "${MBEDTLS_INSTALL}/include/"
-    cp library/ppc_config_patch.h "${MBEDTLS_INSTALL}/include/mbedtls/"
-
-    log "mbedTLS installed to ${MBEDTLS_INSTALL}"
-
-    # Verify
-    if [ -f "${MBEDTLS_INSTALL}/lib/libmbedtls.a" ]; then
-        log "SUCCESS: mbedTLS built for PowerPC!"
-        ls -la "${MBEDTLS_INSTALL}/lib/"
-    else
-        error "mbedTLS build failed - library not found"
-    fi
+    PREFIX="${MBEDTLS_INSTALL}" WORK="${MBEDTLS_DIR}" \
+        "${SCRIPT_DIR:-$(cd "$(dirname "$0")" && pwd)}/build_mbedtls_tiger.sh" \
+        "${BUILD_DIR}/mbedtls-${MBEDTLS_VERSION}.tar.bz2"
 }
 
 # ==============================================================================
@@ -220,7 +107,7 @@ build_ssl_bridge() {
         -o "${BUILD_DIR}/ssl_bridge_test" \
         mbedtls_firefox_patch.c \
         -L"${MBEDTLS_INSTALL}/lib" \
-        -lmbedtls -lmbedx509 -lmbedcrypto \
+        -lmbedtls -lmbedx509 -ltfpsacrypto \
         ${LDFLAGS}
 
     log "Test binary: ${BUILD_DIR}/ssl_bridge_test"
@@ -276,7 +163,7 @@ PATCH_EOF
 @@ -50,6 +50,13 @@ endif
  ifdef POCKETFOX_SSL_BRIDGE
  # Link with PocketFox SSL bridge (mbedTLS backend)
- EXTRA_LIBS += -lpocketfox_ssl -lmbedtls -lmbedx509 -lmbedcrypto
+ EXTRA_LIBS += -lpocketfox_ssl -lmbedtls -lmbedx509 -ltfpsacrypto
 +DEFINES += -DPOCKETFOX_SSL_BRIDGE
 +endif
 +
