@@ -80,6 +80,35 @@ int pocketfox_ssl_connect(PocketFoxSSL* ctx, const char* hostname, int port);
  */
 int pocketfox_ssl_read(PocketFoxSSL* ctx, unsigned char* buf, size_t len);
 
+/* Returned by pocketfox_ssl_read() for a connection with nonblocking reads
+ * on, when no data arrived for about a second. Not an error: read again,
+ * or give up if the user pressed Stop. */
+#define POCKETFOX_SSL_TIMEOUT (-2)
+
+/**
+ * Opt in to the one-second POCKETFOX_SSL_TIMEOUT return from reads.
+ * Default off: reads wait until data, end of stream, or an error.
+ */
+void pocketfox_ssl_set_nonblocking_reads(PocketFoxSSL *ctx, int on);
+
+/**
+ * While *flag is nonzero, connect and read give up within about a second
+ * (read returns -1, connect fails with "Stopped"). NULL turns it off.
+ */
+void pocketfox_ssl_set_cancel(PocketFoxSSL *ctx, volatile const int *flag);
+
+/**
+ * @return 1 if this connection's handshake resumed a saved session (no
+ * certificate chain was sent or verified), else 0.
+ */
+int pocketfox_ssl_resumed(PocketFoxSSL *ctx);
+
+/**
+ * Handshakes this process has done: full (certificate verified) and
+ * resumed. Either pointer may be NULL.
+ */
+void pocketfox_ssl_stats(unsigned long *full, unsigned long *resumed);
+
 /**
  * Write data to SSL connection.
  * @param ctx SSL context
@@ -90,7 +119,9 @@ int pocketfox_ssl_read(PocketFoxSSL* ctx, unsigned char* buf, size_t len);
 int pocketfox_ssl_write(PocketFoxSSL* ctx, const unsigned char* buf, size_t len);
 
 /**
- * Close SSL connection.
+ * Close SSL connection. Saves the session for resumption by the next
+ * connection to the same host.
+ * NOT thread-safe: PocketFox TLS must be used from one thread at a time.
  * @param ctx SSL context
  */
 void pocketfox_ssl_close(PocketFoxSSL* ctx);
@@ -107,8 +138,10 @@ const char* pocketfox_ssl_error(PocketFoxSSL* ctx);
  * ============================================ */
 
 /**
- * Load CA certificate bundle.
- * @param ctx SSL context
+ * Replace the CA roots with a PEM bundle. The TLS configuration is shared
+ * by all connections, so this affects every connection made after the
+ * call, and saved sessions are dropped.
+ * @param ctx SSL context (for the error message)
  * @param path Path to CA bundle file (PEM format)
  * @return 0 on success, -1 on failure
  */

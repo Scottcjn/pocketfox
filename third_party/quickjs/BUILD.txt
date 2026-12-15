@@ -1,0 +1,52 @@
+Building QuickJS + pocketfox_js for PocketFox
+=============================================
+
+Paste into build_browser.sh after the CFLAGS/LDFLAGS lines. It uses the
+script's own $CC and $ARCH_FLAGS ("-arch ppc -mcpu=7450" on PowerPC).
+
+    # --- JavaScript engine: QuickJS + pocketfox_js wrapper ---
+    QJS=third_party/quickjs
+    QJS_CFLAGS="-O2 $ARCH_FLAGS -std=gnu99 -fwrapv -DCONFIG_NO_ATOMICS -D_GNU_SOURCE -DCONFIG_VERSION=\"$(cat $QJS/VERSION)\""
+    JS_OBJS=""
+    for f in quickjs cutils dtoa libregexp libunicode; do
+        # quickjs.c is 61,000 lines: minutes on a G4, so only rebuild when stale
+        if [ ! -f qjs_$f.o ] || [ $QJS/$f.c -nt qjs_$f.o ]; then
+            echo "Compiling $QJS/$f.c..."
+            $CC $QJS_CFLAGS -c $QJS/$f.c -o qjs_$f.o
+        fi
+        JS_OBJS="$JS_OBJS qjs_$f.o"
+    done
+    echo "Compiling pocketfox_js.c..."
+    $CC -O2 $ARCH_FLAGS -std=c89 -pedantic -isystem $QJS -c pocketfox_js.c -o pocketfox_js.o
+    JS_OBJS="$JS_OBJS pocketfox_js.o"
+
+and add $JS_OBJS to the object list of the "Linking PocketFox..." command.
+No new libraries are needed (libm is part of libSystem on Mac OS X; no
+pthread or atomics are used by the engine with -DCONFIG_NO_ATOMICS).
+
+Flags, and why
+--------------
+  -std=gnu99           the engine needs C99 plus GNU extensions (computed
+                       goto, unnamed unions, __attribute__, __builtin_clz).
+                       Nothing newer: no C11, no __int128 on 32-bit, no
+                       atomics.
+  -fwrapv              upstream builds with it; the engine relies on signed
+                       overflow wrapping.
+  -DCONFIG_NO_ATOMICS  PocketFox patch 1 (PATCHES.txt): no <stdatomic.h>.
+  -DCONFIG_VERSION     required by quickjs.c (a string).
+  -D_GNU_SOURCE        what upstream passes everywhere; harmless on Darwin.
+  -isystem $QJS        only for pocketfox_js.c: quickjs.h is C99, so it is
+                       taken as a system header and the wrapper's own code
+                       is checked as strict C89. If gcc 4.0 objects to
+                       quickjs.h in C89 mode, compile pocketfox_js.c with
+                       "-std=gnu99 -I$QJS" instead; no source change needed.
+
+If gcc 4.0 struggles with quickjs.c at -O2 (the interpreter loop
+JS_CallInternal is one very large function), use -O1 or -Os for that one
+file.
+
+Tests
+-----
+    sh tests/run_js_tests.sh                       # Linux: ASan + UBSan
+    CC="gcc-4.0 -arch ppc" SAN= OPT=-O2 sh tests/run_js_tests.sh    # Tiger
+    CC="gcc-4.2 -arch ppc" SAN= OPT=-O2 sh tests/run_js_tests.sh    # Leopard

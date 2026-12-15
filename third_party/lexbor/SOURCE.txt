@@ -1,0 +1,44 @@
+lexbor - HTML5 parser, DOM, CSS syntax and selectors (C99)
+
+Upstream repo : https://github.com/lexbor/lexbor   (official upstream)
+Tag           : v3.0.1
+Commit sha    : 7e278c0188489bfce6b71ced0cc900cbb31e6244
+Tarball URL   : https://github.com/lexbor/lexbor/archive/refs/tags/v3.0.1.tar.gz
+Tarball sha256: 08ce3d18efdd09b8b3488779b97509f83cc181e09a5a4cd8162ac08d77266600
+Downloaded    : 2026-12-05T22:13:17Z (UTC), anonymous HTTPS, no account
+License       : Apache License 2.0 (LICENSE and NOTICE are kept beside this file)
+  sha256 LICENSE: 7321caa1f366dfbebf799b6c6c2604772dbb12ef10ed6a6b7cbb384b3401c4dd
+  sha256 NOTICE : b87f965fd2eba846a0a502d633dd7e7a680b93de5c514c404c948ccf1e5c9dc7
+
+What is here (copied unchanged from the tarball, same relative paths):
+  LICENSE NOTICE README.md version
+  source/lexbor/core        memory pools, strings, hash, number conversion
+  source/lexbor/dom         DOM nodes, attributes, tree mutation
+  source/lexbor/html        HTML5 tokenizer, tree builder, serializer,
+                            <meta charset> prescan
+  source/lexbor/tag         tag name table
+  source/lexbor/ns          namespace table
+  source/lexbor/css         CSS syntax, selectors, properties, stylesheet parser
+  source/lexbor/selectors   matching selectors against the DOM
+  source/lexbor/ports/posix malloc/file ports for POSIX systems
+
+What was left out of the tarball (not needed yet; ~18 MB of source):
+  source/lexbor/encoding    legacy charset tables (11 MB). pocketfox_dom.c
+                            decodes UTF-8, UTF-16 and windows-1252 itself.
+                            Add this module to support Shift_JIS, GBK,
+                            ISO-8859-2 and friends.
+  source/lexbor/style       CSS cascade attached to DOM elements. It compiled
+                            cleanly with -std=gnu99 -pedantic on 2026-12-05;
+                            add it when the cascade work starts.
+  source/lexbor/unicode, url, punycode, engine, utils, ports/windows_nt
+  test/, examples/, benchmarks/, utils/, packaging/, CMake files at top level
+
+Terms PocketFox relies on (Apache-2.0): free use, modification and
+redistribution in source and binary form, including commercially; keep the
+LICENSE and NOTICE files with any copy; state changes made to files (see
+PATCHES.txt); patent grant ends for anyone who sues over the work.
+PocketFox itself stays MIT; Apache-2.0 code can be combined with MIT code.
+
+How to update: download the new tag's tarball from the URL pattern above,
+replace the eight source directories, re-check PATCHES.txt, run
+./build_dom.sh test, and update the tag, sha, date and sha256 lines here.

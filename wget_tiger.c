@@ -1,12 +1,19 @@
 /*
  * wget for PowerPC Mac OS X Tiger
- * Uses mbedTLS for HTTPS support
+ * HTTPS (TLS 1.2 and 1.3) goes through pocketfox_ssl_tiger.c, which uses
+ * mbedTLS 4.1 LTS. This file calls only the pocketfox_ssl_* functions
+ * declared below, never mbedTLS directly.
  *
- * Build:
+ * Build (mbedTLS installed by ./build_mbedtls_tiger.sh; its crypto library
+ * is libtfpsacrypto.a, not libmbedcrypto.a as in mbedTLS 2.x/3.x):
+ *   MB=./pocketfox-build/mbedtls-install
  *   gcc -arch ppc -std=c99 -O2 -mcpu=7450 -DHAVE_MBEDTLS \
- *       -I./mbedtls-2.28.8/include -o wget \
+ *       -I$MB/include -o wget \
  *       wget_tiger.c pocketfox_ssl_tiger.c \
- *       -L./mbedtls-2.28.8/library -lmbedtls -lmbedx509 -lmbedcrypto
+ *       -L$MB/lib -lmbedtls -lmbedx509 -ltfpsacrypto
+ *
+ * Certificates are verified by default against the embedded CA bundle
+ * (pocketfox_cacert.h). -k turns that off.
  *
  * Usage:
  *   ./wget https://example.com/file.txt
